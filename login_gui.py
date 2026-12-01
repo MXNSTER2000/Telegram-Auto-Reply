@@ -1,0 +1,343 @@
+import asyncio
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk
+
+from pyrogram import Client
+from pyrogram.errors import (
+    ApiIdInvalid,
+    FloodWait,
+    PasswordHashInvalid,
+    PhoneCodeExpired,
+    PhoneCodeInvalid,
+    PhoneNumberInvalid,
+    SessionPasswordNeeded,
+)
+
+from envutil import env, load_env, set_env_values
+
+BASE = Path(__file__).resolve().parent
+CONFIG_PATH = BASE / "config.json"
+ENV_PATH = BASE / ".env"
+ACCOUNT_PATH = BASE / "account.json"
+GUI_PID_PATH = BASE / "gui.pid"
+
+
+def get_session_name() -> str:
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        return str(data.get("session_name") or "autoreply").strip() or "autoreply"
+    except (OSError, ValueError):
+        return "autoreply"
+
+
+def describe_error(exc: Exception) -> str:
+    if isinstance(exc, ApiIdInvalid):
+        return "API ID / API hash salah. Periksa lagi di my.telegram.org."
+    if isinstance(exc, PhoneNumberInvalid):
+        return "Nomor HP ditolak Telegram. Pakai format +62812...."
+    if isinstance(exc, PhoneCodeInvalid):
+        return "Kode verifikasi salah terlalu banyak. Klik Kirim kode lagi."
+    if isinstance(exc, PhoneCodeExpired):
+        return "Kode verifikasi sudah kedaluwarsa. Klik Kirim kode lagi."
+    if isinstance(exc, FloodWait):
+        return f"Terlalu banyak percobaan. Tunggu {exc.value} detik lalu coba lagi."
+    if isinstance(exc, PasswordHashInvalid):
+        return "Password 2FA salah. Coba lagi."
+    return f"Gagal: {exc}"
+
+
+class LoginApp:
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.events: queue.Queue = queue.Queue()
+        self.aq: asyncio.Queue | None = None
+        self.loop = asyncio.new_event_loop()
+        self.worker: threading.Thread | None = None
+        self.client: Client | None = None
+        self.stage = "creds"
+
+        root.title("Login Telegram - Auto Reply")
+        root.geometry("480x340")
+        root.resizable(False, False)
+        root.configure(padx=18, pady=14)
+
+        self.status = tk.StringVar(value="Isi data dari my.telegram.org > API development tools.")
+        self.status_label = tk.Label(
+            root, textvariable=self.status, fg="#444", justify="left", wraplength=440
+        )
+        self.status_label.pack(anchor="w", pady=(0, 10))
+
+        self.creds = ttk.Frame(root)
+        self.creds.pack(fill="x")
+
+        load_env(str(ENV_PATH))
+        self.api_id_var = tk.StringVar(value=env("API_ID"))
+        self.api_hash_var = tk.StringVar(value=env("API_HASH"))
+        self.phone_var = tk.StringVar(value=env("PHONE"))
+
+        self._field(self.creds, "API ID", self.api_id_var)
+        self._field(self.creds, "API hash", self.api_hash_var)
+        self._field(self.creds, "Nomor HP", self.phone_var, hint="contoh +6281234567890")
+
+        self.login_btn = ttk.Button(self.creds, text="Kirim kode", command=self.start_login)
+        self.login_btn.pack(anchor="w", pady=(12, 0))
+        root.bind("<Return>", self._on_enter)
+
+        self.code_frame = ttk.Frame(root)
+        self.code_var = tk.StringVar()
+        self._field(self.code_frame, "Kode Telegram", self.code_var)
+        self.code_btn = ttk.Button(self.code_frame, text="Verifikasi", command=self.submit_code)
+        self.code_btn.pack(anchor="w", pady=(12, 0))
+
+        self.pass_frame = ttk.Frame(root)
+        self.pass_var = tk.StringVar()
+        self._field(self.pass_frame, "Password 2FA", self.pass_var, show="*")
+        self.pass_btn = ttk.Button(self.pass_frame, text="Masuk", command=self.submit_password)
+        self.pass_btn.pack(anchor="w", pady=(12, 0))
+
+        self.done_frame = ttk.Frame(root)
+        self.done_label = tk.Label(self.done_frame, justify="left", wraplength=440, fg="#0a5")
+        self.done_label.pack(anchor="w")
+        ttk.Button(self.done_frame, text="Mulai auto-reply", command=self.start_bot).pack(
+            anchor="w", pady=(12, 0)
+        )
+
+        self.root.after(200, self.pump_events)
+
+    def _field(self, parent, label: str, var: tk.StringVar, show: str = "", hint: str = "") -> None:
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text=label, width=13).pack(side="left")
+        entry = ttk.Entry(row, textvariable=var, show=show, width=36)
+        entry.pack(side="left", fill="x", expand=True)
+        if hint:
+            ttk.Label(parent, text=hint, foreground="#777").pack(anchor="w", padx=(105, 0))
+
+    def _busy(self, busy: bool) -> None:
+        state = "disabled" if busy else "normal"
+        self.login_btn.configure(state=state)
+
+    def _on_enter(self, _event=None) -> None:
+        if self.stage == "creds" and str(self.login_btn["state"]) != "disabled":
+            self.start_login()
+        elif self.stage == "code" and str(self.code_btn["state"]) != "disabled":
+            self.submit_code()
+        elif self.stage == "pass" and str(self.pass_btn["state"]) != "disabled":
+            self.submit_password()
+        elif self.stage == "done":
+            self.start_bot()
+
+    def start_login(self) -> None:
+        api_id = self.api_id_var.get().strip()
+        api_hash = self.api_hash_var.get().strip()
+        phone = self.phone_var.get().strip().replace(" ", "")
+
+        if not api_id.isdigit() or not (5 <= len(api_id) <= 10):
+            self.status.set("API ID harus angka (5-10 digit).")
+            return
+        if not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
+            self.status.set(f"API hash harus 32 karakter (sekarang {len(api_hash)}). Salin ulang dari my.telegram.org.")
+            return
+        if not re.fullmatch(r"\+?\d{8,15}", phone):
+            self.status.set("Nomor HP tidak valid. Contoh: +6281234567890")
+            return
+
+        self._busy(True)
+        self.status.set("Menghubungi Telegram...")
+        self.worker = threading.Thread(
+            target=self._run_flow, args=(int(api_id), api_hash, phone), daemon=True
+        )
+        self.worker.start()
+
+    def _run_flow(self, api_id: int, api_hash: str, phone: str) -> None:
+        asyncio.set_event_loop(self.loop)
+        try:
+            self.loop.run_until_complete(self._flow(api_id, api_hash, phone))
+        except Exception as exc:
+            self.events.put(("error", describe_error(exc)))
+
+    async def _flow(self, api_id: int, api_hash: str, phone: str) -> None:
+        self.aq = asyncio.Queue()
+        session_name = get_session_name()
+        app = Client(session_name, api_id=api_id, api_hash=api_hash, workdir=str(BASE))
+        self.client = app
+        await app.connect()
+        try:
+            me = None
+            try:
+                me = await app.get_me()
+            except Exception:
+                me = None
+
+            if me is None:
+                sent = await app.send_code(phone)
+                kind = getattr(getattr(sent, "type", None), "value", "telegram") or "telegram"
+                label = "aplikasi Telegram" if "app" in str(kind).lower() else f"Telegram ({kind})"
+                self.events.put(("need_code", label))
+
+                for attempt in range(3):
+                    code = await self.aq.get()
+                    try:
+                        await app.sign_in(phone, sent.phone_code_hash, code)
+                        break
+                    except SessionPasswordNeeded:
+                        self.events.put(("need_password", None))
+                        for pw_attempt in range(3):
+                            password = await self.aq.get()
+                            try:
+                                await app.check_password(password)
+                                break
+                            except PasswordHashInvalid:
+                                if pw_attempt == 2:
+                                    raise
+                                self.events.put(("retry_password", "Password 2FA salah, coba lagi."))
+                        break
+                    except PhoneCodeInvalid:
+                        if attempt == 2:
+                            raise
+                        self.events.put(("retry_code", "Kode salah, coba lagi."))
+                    except PhoneCodeExpired:
+                        raise
+
+                me = await app.get_me()
+
+            set_env_values(
+                {"API_ID": str(api_id), "API_HASH": api_hash, "PHONE": phone},
+                ENV_PATH,
+            )
+            full_name = " ".join(filter(None, [me.first_name, me.last_name])).strip()
+            try:
+                ACCOUNT_PATH.write_text(
+                    json.dumps(
+                        {
+                            "id": me.id,
+                            "name": full_name,
+                            "username": me.username or "",
+                            "phone": phone,
+                            "session_name": session_name,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            self.events.put(("done", f"Akun: {full_name}\n@{me.username or '-'}  (ID {me.id})"))
+        finally:
+            try:
+                await app.disconnect()
+            except Exception:
+                pass
+
+    def _answer(self, value: str) -> None:
+        if self.aq is None:
+            return
+        self.loop.call_soon_threadsafe(self.aq.put_nowait, value)
+
+    def submit_code(self) -> None:
+        code = self.code_var.get().strip().replace(" ", "")
+        if not code:
+            return
+        self.code_btn.configure(state="disabled")
+        self.status.set("Memeriksa kode...")
+        self._answer(code)
+
+    def submit_password(self) -> None:
+        password = self.pass_var.get()
+        if not password:
+            return
+        self.pass_btn.configure(state="disabled")
+        self.status.set("Memeriksa password...")
+        self._answer(password)
+
+    def pump_events(self) -> None:
+        try:
+            while True:
+                kind, payload = self.events.get_nowait()
+                if kind == "need_code":
+                    self.stage = "code"
+                    self.creds.pack_forget()
+                    self.pass_frame.pack_forget()
+                    self.done_frame.pack_forget()
+                    self.code_var.set("")
+                    self.code_btn.configure(state="normal")
+                    self.code_frame.pack(fill="x")
+                    self.status.set(f"Kode dikirim ke {payload}. Masukkan kode di sini.")
+                    self._focus_entry(self.code_frame)
+                elif kind == "retry_code":
+                    self.stage = "code"
+                    self.code_var.set("")
+                    self.code_btn.configure(state="normal")
+                    self.status.set(payload)
+                    self._focus_entry(self.code_frame)
+                elif kind == "need_password":
+                    self.stage = "pass"
+                    self.code_frame.pack_forget()
+                    self.pass_var.set("")
+                    self.pass_btn.configure(state="normal")
+                    self.pass_frame.pack(fill="x")
+                    self.status.set("Akun memakai verifikasi 2 langkah. Masukkan password Telegram Anda.")
+                    self._focus_entry(self.pass_frame)
+                elif kind == "retry_password":
+                    self.stage = "pass"
+                    self.pass_var.set("")
+                    self.pass_btn.configure(state="normal")
+                    self.status.set(payload)
+                    self._focus_entry(self.pass_frame)
+                elif kind == "done":
+                    self.stage = "done"
+                    self.code_frame.pack_forget()
+                    self.pass_frame.pack_forget()
+                    self.creds.pack_forget()
+                    self.done_label.configure(text=f"Login berhasil.\n{payload}\n\nSesi tersimpan, tidak perlu login lagi.")
+                    self.done_frame.pack(fill="x")
+                    self.status.set("Selesai.")
+                elif kind == "error":
+                    self.stage = "creds"
+                    self.code_frame.pack_forget()
+                    self.pass_frame.pack_forget()
+                    self.done_frame.pack_forget()
+                    self.creds.pack(fill="x")
+                    self.status.set(payload)
+                    self._busy(False)
+                    self.code_btn.configure(state="normal")
+                    self.pass_btn.configure(state="normal")
+        except queue.Empty:
+            pass
+        self.root.after(200, self.pump_events)
+
+    def _focus_entry(self, container) -> None:
+        for child in container.winfo_children():
+            if isinstance(child, ttk.Frame):
+                for sub in child.winfo_children():
+                    if isinstance(sub, ttk.Entry):
+                        sub.focus_set()
+                        return
+
+    def start_bot(self) -> None:
+        if not GUI_PID_PATH.exists():
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            exe = str(pythonw if pythonw.exists() else sys.executable)
+            flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            subprocess.Popen([exe, "gui.py"], cwd=str(BASE), creationflags=flags)
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    try:
+        root.attributes("-topmost", True)
+        root.after(1500, lambda: root.attributes("-topmost", False))
+    except Exception:
+        pass
+    LoginApp(root)
+    root.mainloop()

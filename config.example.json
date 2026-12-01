@@ -1,0 +1,123 @@
+{
+  "session_name": "autoreply",
+  "reply_in_groups": false,
+  "ignore_bots": true,
+  "ignore_service_messages": true,
+  "cooldown_seconds": 60,
+  "delay_seconds": [
+    1.0,
+    3.0
+  ],
+  "blacklist_user_ids": [],
+  "reply_mode": "both",
+  "rules": [
+    {
+      "name": "sapaan",
+      "enabled": true,
+      "type": "keyword",
+      "pattern": [
+        "halo",
+        "hai",
+        "hi",
+        "assalamualaikum",
+        "pagi",
+        "siang",
+        "malam"
+      ],
+      "reply": "Halo! 👋 Saya sedang tidak memegang HP. Pesan Anda sudah saya terima dan akan dibalas secepatnya."
+    },
+    {
+      "name": "harga",
+      "enabled": true,
+      "type": "keyword",
+      "pattern": [
+        "harga",
+        "berapa",
+        "biaya",
+        "price",
+        "ongkir"
+      ],
+      "reply": "Terima kasih sudah bertanya. Untuk info harga dan ongkir terbaru saya balas manual ya begitu sempat. 🙏"
+    },
+    {
+      "name": "jam-operasional",
+      "enabled": false,
+      "type": "keyword",
+      "pattern": [
+        "jam buka",
+        "buka jam",
+        "tutup jam",
+        "jam operasional"
+      ],
+      "reply": "Kami buka setiap hari pukul 09.00-21.00 WIB."
+    },
+    {
+      "name": "fallback",
+      "enabled": false,
+      "type": "any",
+      "pattern": [],
+      "reply": "Terima kasih sudah menghubungi. Ini balasan otomatis; pesan Anda akan saya balas manual secepatnya."
+    },
+    {
+      "name": "ai-chat",
+      "enabled": true,
+      "type": "ai",
+      "pattern": [],
+      "prompt": "",
+      "reply": "Terima kasih sudah menghubungi. Pesan Anda akan saya balas manual secepatnya."
+    }
+  ],
+  "llm": {
+    "enabled": true,
+    "system_prompt": "Kamu membalas pesan Telegram atas nama pemilik akun ini. Jawab singkat, ramah, dan sopan dalam Bahasa Indonesia (kecuali pesan masuk memakai bahasa lain). Jangan mengarang informasi yang tidak kamu ketahui; jika perlu, katakan akan dibalas manual nanti. Jangan sebut bahwa kamu AI kecuali ditanya langsung. Maksimal 3 kalimat.",
+    "knowledge": "",
+    "temperature": 0.7,
+    "max_tokens": 700,
+    "history_messages": 6,
+    "fallback": "Terima kasih sudah menghubungi. Pesan Anda akan saya balas manual secepatnya.",
+    "engines": [
+      {
+        "preset": "groq",
+        "label": "Groq (gratis)",
+        "type": "api",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "llama-3.3-70b-versatile",
+        "key_env": "GROQ_API_KEY",
+        "api_key": "",
+        "command": "",
+        "args": [],
+        "enabled": true,
+        "timeout": 40,
+        "min_interval": 2.0
+      },
+      {
+        "preset": "openrouter-nemotron",
+        "label": "OpenRouter - Nemotron Super (gratis)",
+        "type": "api",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "nvidia/nemotron-3.5-super-vl:free",
+        "key_env": "OPENROUTER_API_KEY",
+        "api_key": "",
+        "command": "",
+        "args": [],
+        "enabled": false,
+        "timeout": 40,
+        "min_interval": 2.0
+      },
+      {
+        "preset": "ollama",
+        "label": "Ollama lokal",
+        "type": "local",
+        "base_url": "http://127.0.0.1:11434/v1",
+        "model": "hermes3",
+        "key_env": "",
+        "api_key": "",
+        "command": "",
+        "args": [],
+        "enabled": false,
+        "timeout": 60,
+        "min_interval": 0.0
+      }
+    ]
+  }
+}

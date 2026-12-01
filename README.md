@@ -1,0 +1,48 @@
+# Telegram Auto Reply
+
+Aplikasi auto-reply untuk akun Telegram pribadi (userbot) berbasis Python (`kurigram` / Pyrogram) dengan antarmuka GUI `tkinter` dan dukungan balasan **Premade** (kata kunci/regex), **AI (LLM)** berantai (*fallback chain*), atau **keduanya**.
+
+## Fitur Utama
+- **Mode Fleksibel**: Pilih **Balasan Premade**, **Balasan AI (LLM)**, atau centang **keduanya** (premade dicoba lebih dulu, pesan lain dijawab AI).
+- **Aturan Lengkap**: Mendukung tipe `keyword`, `exact`, `contains`, `startswith`, `regex`, `any`, dan `ai` — dapat ditambah, dihapus, diubah namanya, serta diatur urutannya langsung dari GUI.
+- **Selector Sumber AI & Fallback Chain**: Mendukung API OpenAI-compatible (Groq, OpenRouter, Gemini, DeepSeek, OpenAI, Cerebras, Mistral, Kustom), server lokal (Ollama, LM Studio), serta CLI (`claude`, `codex`, `gemini`, `copilot`, `opencode`).
+- **Editor Pre-Prompt & Konteks Usaha**: Template pre-prompt siap pakai, info usaha/FAQ, parameter (`temperature`, `max_tokens`, `history_messages`), serta tombol uji langsung.
+- **Kontrol Anti-Spam**: *Cooldown* per chat, jeda acak sebelum mengirim, filter grup/bot/pesan servis, dan *blacklist* ID user.
+- **Log Terstruktur**: Menampilkan alur `[MASUK]`, `[ATURAN]`, `[AI TRY/OK/FAIL/FALLBACK]`, `[KELUAR]`, `[TERKIRIM]`, `[LEWATI]`, dan `[GAGAL]` dengan pewarnaan & toggle *Auto-scroll*.
+
+## Struktur File
+- `Auto Reply.bat` — Menjalankan GUI utama (`gui.py`).
+- `start.bat` — Menjalankan bot langsung di mode terminal (`autoreply.py`).
+- `login.bat` — Setup kredensial & login Telegram lewat terminal (`login.py`).
+- `gui.py` & `dialogs.py` — Antarmuka GUI utama, manajemen aturan, selector sumber AI, pre-prompt, dan log viewer.
+- `login_gui.py` — Antarmuka login Telegram berbasis GUI (mendukung OTP & 2FA).
+- `autoreply.py` — Mesin penerima pesan & pengirim balasan otomatis (*hot-reload* `config.json`).
+- `engine.py` — Orkestrasi panggilan AI (API, lokal, CLI) beserta *fallback chain*.
+- `envutil.py` — Utilitas pembaca/penulis `.env` tanpa menimpa key lain.
+- `config.example.json` & `.env.example` — Template konfigurasi (disalin otomatis ke `config.json` jika belum ada).
+- `tests/` — Suite pengujian unit (`unittest`).
+
+## Instalasi & Setup
+1. Buat virtual environment dan instal dependensi:
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\pip.exe install -r requirements.txt
+   ```
+2. Salin `.env.example` menjadi `.env` (atau biarkan proses login yang membuatnya).
+3. Login ke Telegram untuk membuat file sesi (`autoreply.session`):
+   - Jalankan `login.bat`, **atau** buka `Auto Reply.bat` lalu klik **Login / Akun...**.
+   - Masukkan `API_ID` dan `API_HASH` dari [my.telegram.org](https://my.telegram.org) serta nomor HP (`+62...`).
+
+## Konfigurasi AI (Opsional)
+1. Buka `Auto Reply.bat` -> klik **Pilih Sumber AI...** untuk mengaktifkan satu sumber (**Pakai Ini Saja**) atau menyusun urutan cadangan.
+2. Klik **Ubah...** pada sumber AI untuk mengisi **API Key** (bisa disimpan ke `.env` melalui `Nama Env`, atau disimpan langsung dengan mengosongkan `Nama Env`).
+3. Buka tab **2. Pre-Prompt, Konteks & Parameter** untuk mengatur gaya balasan, info usaha/FAQ, dan menguji respons AI lewat **Tes Rantai AI**.
+
+## Menjalankan Aplikasi
+- **Mode GUI**: Klik ganda `Auto Reply.bat` lalu tekan **Mulai**.
+- **Mode Terminal**: Jalankan `start.bat`.
+
+## Menjalankan Pengujian
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```

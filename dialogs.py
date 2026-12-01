@@ -1,0 +1,971 @@
+import json
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import messagebox, ttk
+
+import engine
+from envutil import set_env_values
+
+BASE = Path(__file__).resolve().parent
+CONFIG_PATH = BASE / "config.json"
+ENV_PATH = BASE / ".env"
+ACCOUNT_PATH = BASE / "account.json"
+
+DEFAULT_PROMPT = (
+    "Kamu membalas pesan Telegram atas nama pemilik akun ini. "
+    "Jawab singkat, ramah, dan sopan dalam Bahasa Indonesia (kecuali pesan masuk "
+    "memakai bahasa lain). Jangan mengarang informasi yang tidak kamu ketahui; "
+    "jika perlu, katakan akan dibalas manual nanti. Jangan sebut bahwa kamu AI "
+    "kecuali ditanya langsung. Maksimal 3 kalimat."
+)
+
+PROMPT_TEMPLATES = {
+    "Default (Ramah & Singkat)": DEFAULT_PROMPT,
+    "Customer Service Toko": (
+        "Kamu adalah admin toko yang ramah, responsif, dan membantu. "
+        "Jawab pertanyaan pelanggan berdasarkan info usaha yang tersedia dalam Bahasa Indonesia "
+        "yang sopan dan ringkas (maksimal 3 kalimat). Jika tidak tahu detail stok atau harga pasti, "
+        "sampaikan bahwa pemilik akan segera membalas secara manual."
+    ),
+    "Asisten Pribadi (Sedang Sibuk)": (
+        "Kamu membalas pesan Telegram sementara karena pemilik akun sedang sibuk atau tidak memegang HP. "
+        "Jawab singkat, sopan, dan beri tahu bahwa pesan sudah diterima serta akan dibalas langsung begitu sempat. "
+        "Maksimal 2 kalimat."
+    ),
+    "Profesional & Formal": (
+        "Anda membalas pesan atas nama pemilik akun dengan nada profesional, jelas, dan sopan. "
+        "Gunakan Bahasa Indonesia baku yang singkat (maksimal 3 kalimat) dan jangan berspekulasi "
+        "atas informasi yang tidak tercantum pada konteks."
+    ),
+}
+
+
+def read_env() -> dict:
+    data = {}
+    if not ENV_PATH.exists():
+        return data
+    for raw in ENV_PATH.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        data[key.strip()] = value.strip().strip('"').strip("'")
+    return data
+
+
+def write_env_value(key: str, value: str) -> None:
+    set_env_values({key: value}, ENV_PATH)
+
+
+def read_config() -> dict:
+    example = BASE / "config.example.json"
+    if not CONFIG_PATH.exists() and example.exists():
+        CONFIG_PATH.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+    with open(CONFIG_PATH, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_config(cfg: dict) -> None:
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+
+def save_fields(cfg: dict, *keys: str) -> None:
+    disk = read_config()
+    for key in keys:
+        if key in cfg:
+            disk[key] = cfg[key]
+    write_config(disk)
+    cfg.clear()
+    cfg.update(disk)
+
+
+def save_account_info(info: dict) -> None:
+    try:
+        ACCOUNT_PATH.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def clear_account_info() -> None:
+    try:
+        ACCOUNT_PATH.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def get_account_status(cfg: dict | None = None) -> dict:
+    """Inspect .env, .session, and account.json to describe current login state."""
+    cfg = cfg or {}
+    env_data = read_env()
+    session_name = str(cfg.get("session_name") or "autoreply").strip() or "autoreply"
+    session_path = BASE / f"{session_name}.session"
+    has_creds = bool(env_data.get("API_ID") and env_data.get("API_HASH"))
+    has_session = session_path.exists()
+    logged_in = has_creds and has_session
+
+    info: dict = {}
+    if ACCOUNT_PATH.exists():
+        try:
+            info = json.loads(ACCOUNT_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            info = {}
+
+    return {
+        "logged_in": logged_in,
+        "has_creds": has_creds,
+        "has_session": has_session,
+        "session_name": session_name,
+        "session_path": session_path,
+        "id": info.get("id", ""),
+        "name": info.get("name", ""),
+        "username": info.get("username", ""),
+        "phone": info.get("phone") or env_data.get("PHONE", ""),
+    }
+
+
+class AIDialog(tk.Toplevel):
+    """Unified dialog for AI source selector/priority and pre-prompt configuration."""
+
+    def __init__(self, app, initial_tab: int = 0) -> None:
+        super().__init__(app.root)
+        self.app = app
+        self.cfg = app.cfg
+        self.llm = self.cfg.setdefault("llm", {})
+        self.engines = [engine.normalize(item) for item in self.llm.get("engines") or []]
+
+        self.title("Pengaturan AI & Pre-Prompt")
+        self.geometry("820x640")
+        self.minsize(740, 560)
+        self.transient(app.root)
+        self.grab_set()
+
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill="both", expand=True)
+
+        self.tab_sources = ttk.Frame(self.notebook, padding=10)
+        self.tab_prompt = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(self.tab_sources, text="1. Sumber AI (Selector & Prioritas)")
+        self.notebook.add(self.tab_prompt, text="2. Pre-Prompt, Konteks & Parameter")
+
+        self._build_sources_tab()
+        self._build_prompt_tab()
+
+        if initial_tab in (0, 1):
+            self.notebook.select(initial_tab)
+
+        self.refresh_engines()
+
+    def _build_sources_tab(self) -> None:
+        tab = self.tab_sources
+        ttk.Label(
+            tab,
+            text="Sumber dicoba berurutan dari atas (#1). Klik 'Pakai Ini Saja' untuk memilih satu AI, atau aktifkan beberapa sebagai cadangan.",
+            foreground="#555555",
+            wraplength=760,
+        ).pack(anchor="w")
+
+        cols = ("order", "name", "type", "model", "status")
+        self.tree = ttk.Treeview(tab, columns=cols, show="headings", height=11)
+        self.tree.heading("order", text="#")
+        self.tree.heading("name", text="Sumber AI")
+        self.tree.heading("type", text="Tipe")
+        self.tree.heading("model", text="Model / Perintah")
+        self.tree.heading("status", text="Status")
+        self.tree.column("order", width=40, anchor="center")
+        self.tree.column("name", width=230, anchor="w")
+        self.tree.column("type", width=60, anchor="center")
+        self.tree.column("model", width=220, anchor="w")
+        self.tree.column("status", width=220, anchor="w")
+        self.tree.pack(fill="both", expand=True, pady=(8, 0))
+        self.tree.bind("<Double-1>", lambda _e: self.edit_engine())
+
+        row1 = ttk.Frame(tab)
+        row1.pack(fill="x", pady=(10, 0))
+        ttk.Button(row1, text="Pakai Ini Saja", command=self.use_only_selected).pack(side="left")
+        ttk.Button(row1, text="Aktif / Nonaktif", command=self.toggle_engine).pack(side="left", padx=6)
+        ttk.Button(row1, text="Naik", command=lambda: self.move_engine(-1)).pack(side="left", padx=(14, 0))
+        ttk.Button(row1, text="Turun", command=lambda: self.move_engine(1)).pack(side="left", padx=6)
+        ttk.Button(row1, text="Tes Sumber Ini", command=self.test_selected_engine).pack(side="right")
+
+        row2 = ttk.Frame(tab)
+        row2.pack(fill="x", pady=(8, 0))
+        ttk.Button(row2, text="Tambah...", command=self.add_engine).pack(side="left")
+        ttk.Button(row2, text="Ubah...", command=self.edit_engine).pack(side="left", padx=6)
+        ttk.Button(row2, text="Hapus", command=self.remove_engine).pack(side="left")
+        ttk.Button(row2, text="Tutup", command=self.destroy).pack(side="right")
+        ttk.Button(row2, text="Segarkan Status", command=self.refresh_engines).pack(side="right", padx=6)
+
+        self.v_source_status = tk.StringVar(value="")
+        ttk.Label(tab, textvariable=self.v_source_status, foreground="#444444", wraplength=760).pack(
+            anchor="w", pady=(8, 0)
+        )
+
+    def _build_prompt_tab(self) -> None:
+        tab = self.tab_prompt
+        tab.columnconfigure(1, weight=1)
+        tab.rowconfigure(1, weight=1)
+        tab.rowconfigure(2, weight=1)
+
+        tpl_row = ttk.Frame(tab)
+        tpl_row.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Label(tpl_row, text="Template Pre-Prompt:").pack(side="left")
+        self.v_template = tk.StringVar(value=list(PROMPT_TEMPLATES)[0])
+        ttk.Combobox(
+            tpl_row, textvariable=self.v_template, values=list(PROMPT_TEMPLATES), state="readonly", width=32
+        ).pack(side="left", padx=(8, 6))
+        ttk.Button(tpl_row, text="Terapkan Template", command=self.apply_template).pack(side="left")
+        ttk.Button(tpl_row, text="Reset Default", command=self.reset_prompt).pack(side="right")
+
+        ttk.Label(tab, text="Pre-Prompt\n(Instruksi Sistem):").grid(row=1, column=0, sticky="nw", pady=(10, 0))
+        self.txt_prompt = tk.Text(tab, height=6, wrap="word", font=("Segoe UI", 9))
+        self.txt_prompt.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(10, 0))
+        self.txt_prompt.insert("1.0", str(self.llm.get("system_prompt") or DEFAULT_PROMPT))
+
+        ttk.Label(tab, text="Konteks / Info Usaha\n(Harga, Jam, FAQ):").grid(
+            row=2, column=0, sticky="nw", pady=(10, 0)
+        )
+        self.txt_knowledge = tk.Text(tab, height=5, wrap="word", font=("Segoe UI", 9))
+        self.txt_knowledge.grid(row=2, column=1, sticky="nsew", padx=(8, 0), pady=(10, 0))
+        self.txt_knowledge.insert("1.0", str(self.llm.get("knowledge") or ""))
+
+        ttk.Label(tab, text="Balasan Cadangan:").grid(row=3, column=0, sticky="w", pady=(10, 0))
+        self.v_fallback = tk.StringVar(
+            value=str(
+                self.llm.get("fallback")
+                or "Terima kasih sudah menghubungi. Pesan Anda akan saya balas manual secepatnya."
+            )
+        )
+        ttk.Entry(tab, textvariable=self.v_fallback).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(10, 0))
+
+        params = ttk.Frame(tab)
+        params.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        self.v_temp = tk.StringVar(value=str(self.llm.get("temperature", 0.7)))
+        self.v_tokens = tk.StringVar(value=str(self.llm.get("max_tokens", 700)))
+        self.v_history = tk.StringVar(value=str(self.llm.get("history_messages", 6)))
+        ttk.Label(params, text="Temperature:").pack(side="left")
+        ttk.Entry(params, textvariable=self.v_temp, width=6).pack(side="left", padx=(4, 16))
+        ttk.Label(params, text="Max Tokens:").pack(side="left")
+        ttk.Entry(params, textvariable=self.v_tokens, width=7).pack(side="left", padx=(4, 16))
+        ttk.Label(params, text="Riwayat Chat (pasang):").pack(side="left")
+        ttk.Entry(params, textvariable=self.v_history, width=6).pack(side="left", padx=(4, 0))
+
+        test_box = ttk.LabelFrame(tab, text="Uji Langsung Pre-Prompt & Rantai AI", padding=8)
+        test_box.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        test_box.columnconfigure(1, weight=1)
+        ttk.Label(test_box, text="Contoh pesan masuk:").grid(row=0, column=0, sticky="w")
+        self.v_test_input = tk.StringVar(value="Halo kak, masih buka? Bisa tanya harga?")
+        ttk.Entry(test_box, textvariable=self.v_test_input).grid(row=0, column=1, sticky="ew", padx=(8, 8))
+        ttk.Button(test_box, text="Tes Rantai AI", command=self.test_chain).grid(row=0, column=2)
+        self.v_prompt_status = tk.StringVar(value="")
+        ttk.Label(test_box, textvariable=self.v_prompt_status, foreground="#444444", wraplength=740).grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(6, 0)
+        )
+
+        btns = ttk.Frame(tab)
+        btns.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ttk.Button(btns, text="Simpan Pre-Prompt & Parameter", command=self.save_prompt).pack(side="left")
+        ttk.Button(btns, text="Tutup", command=self.destroy).pack(side="right")
+
+    def selected_index(self) -> int | None:
+        selection = self.tree.selection()
+        if not selection:
+            return None
+        try:
+            return int(selection[0])
+        except ValueError:
+            return None
+
+    def refresh_engines(self) -> None:
+        sel = self.selected_index()
+        self.tree.delete(*self.tree.get_children())
+        for i, item in enumerate(self.engines):
+            model_or_cmd = item.get("model") or item.get("command") or "-"
+            self.tree.insert(
+                "",
+                "end",
+                iid=str(i),
+                values=(i + 1, item["label"], item["type"], model_or_cmd, "memeriksa..."),
+            )
+        if sel is not None and self.tree.exists(str(sel)):
+            self.tree.selection_set(str(sel))
+        threading.Thread(target=self._probe_engines, daemon=True).start()
+
+    def _probe_engines(self) -> None:
+        rows = []
+        for item in list(self.engines):
+            state, note = engine.status(item)
+            rows.append(state + (f" — {note}" if note else ""))
+        self.after(0, lambda: self._apply_probe(rows))
+
+    def _apply_probe(self, rows: list[str]) -> None:
+        if not self.winfo_exists():
+            return
+        for i, text in enumerate(rows):
+            if self.tree.exists(str(i)):
+                self.tree.set(str(i), "status", text)
+
+    def persist_engines(self) -> None:
+        self.llm["engines"] = [engine.normalize(item) for item in self.engines]
+        save_fields(self.app.cfg, "llm")
+        self.llm = self.app.cfg.setdefault("llm", {})
+        self.app.load_settings()
+
+    def add_engine(self) -> None:
+        EngineEditDialog(self)
+
+    def edit_engine(self) -> None:
+        index = self.selected_index()
+        if index is not None:
+            EngineEditDialog(self, index)
+
+    def remove_engine(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            return
+        name = self.engines[index]["label"]
+        if not messagebox.askyesno("Hapus sumber", f"Hapus '{name}' dari daftar?", parent=self):
+            return
+        del self.engines[index]
+        self.persist_engines()
+        self.refresh_engines()
+
+    def move_engine(self, delta: int) -> None:
+        index = self.selected_index()
+        if index is None:
+            return
+        target = index + delta
+        if not (0 <= target < len(self.engines)):
+            return
+        self.engines[index], self.engines[target] = self.engines[target], self.engines[index]
+        self.persist_engines()
+        self.refresh_engines()
+        self.tree.selection_set(str(target))
+
+    def toggle_engine(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            return
+        self.engines[index]["enabled"] = not self.engines[index].get("enabled", True)
+        self.persist_engines()
+        self.refresh_engines()
+
+    def use_only_selected(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            messagebox.showinfo("Pilih sumber", "Pilih salah satu sumber AI di tabel terlebih dahulu.", parent=self)
+            return
+        for i, item in enumerate(self.engines):
+            item["enabled"] = i == index
+        self.persist_engines()
+        self.refresh_engines()
+        self.v_source_status.set(f"Hanya '{self.engines[index]['label']}' yang diaktifkan.")
+
+    def _build_test_messages(self, sample_text: str) -> list[dict]:
+        prompt = self.txt_prompt.get("1.0", "end").strip() or DEFAULT_PROMPT
+        knowledge = self.txt_knowledge.get("1.0", "end").strip()
+        system = prompt + (("\n\nInformasi yang boleh kamu pakai:\n" + knowledge) if knowledge else "")
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": sample_text.strip() or "Halo, tes balasan."},
+        ]
+
+    def test_selected_engine(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            messagebox.showinfo("Pilih sumber", "Pilih salah satu sumber AI di tabel dulu.", parent=self)
+            return
+        eng = engine.normalize(self.engines[index])
+        messages = self._build_test_messages(self.v_test_input.get())
+        self.v_source_status.set(f"Menguji '{eng['label']}'...")
+
+        def work() -> None:
+            started = time.monotonic()
+            try:
+                answer = engine.run_single(eng, messages, temperature=0.7, max_tokens=300)
+                elapsed = time.monotonic() - started
+                self.after(0, lambda: self._done_source_test(eng["label"], answer, elapsed, None))
+            except Exception as exc:
+                elapsed = time.monotonic() - started
+                self.after(0, lambda e=exc: self._done_source_test(eng["label"], None, elapsed, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _done_source_test(self, label: str, answer: str | None, elapsed: float, error: str | None) -> None:
+        if not self.winfo_exists():
+            return
+        if error:
+            self.v_source_status.set(f"Gagal ({elapsed:.1f} dtk): {error[:160]}")
+            messagebox.showerror("Tes sumber gagal", f"{label}:\n\n{error[:1500]}", parent=self)
+        else:
+            self.v_source_status.set(f"Berhasil dari {label} ({elapsed:.1f} dtk).")
+            messagebox.showinfo("Tes berhasil", f"Sumber: {label} ({elapsed:.1f} dtk)\n\n{answer[:1500]}", parent=self)
+
+    def apply_template(self) -> None:
+        tpl = PROMPT_TEMPLATES.get(self.v_template.get())
+        if not tpl:
+            return
+        self.txt_prompt.delete("1.0", "end")
+        self.txt_prompt.insert("1.0", tpl)
+        self.v_prompt_status.set("Template diterapkan (jangan lupa klik Simpan).")
+
+    def reset_prompt(self) -> None:
+        self.txt_prompt.delete("1.0", "end")
+        self.txt_prompt.insert("1.0", DEFAULT_PROMPT)
+        self.v_prompt_status.set("Pre-prompt dikembalikan ke default (jangan lupa klik Simpan).")
+
+    def _read_prompt_fields(self) -> dict | None:
+        try:
+            temp = float(self.v_temp.get())
+            tokens = int(float(self.v_tokens.get()))
+            hist = int(float(self.v_history.get()))
+            if not (0.0 <= temp <= 2.0) or tokens < 20 or hist < 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(
+                "Parameter tidak valid",
+                "Pastikan Temperature (0 - 2), Max Tokens (>= 20), dan Riwayat (>= 0) berupa angka valid.",
+                parent=self,
+            )
+            return None
+        return {
+            "system_prompt": self.txt_prompt.get("1.0", "end").strip() or DEFAULT_PROMPT,
+            "knowledge": self.txt_knowledge.get("1.0", "end").strip(),
+            "fallback": self.v_fallback.get().strip()
+            or "Terima kasih sudah menghubungi. Pesan Anda akan saya balas manual secepatnya.",
+            "temperature": temp,
+            "max_tokens": tokens,
+            "history_messages": hist,
+        }
+
+    def save_prompt(self) -> bool:
+        fields = self._read_prompt_fields()
+        if fields is None:
+            return False
+        self.llm.update(fields)
+        save_fields(self.app.cfg, "llm")
+        self.llm = self.app.cfg.setdefault("llm", {})
+        self.app.load_settings()
+        self.app.flash("Pre-prompt & parameter AI disimpan.")
+        self.v_prompt_status.set("Tersimpan. Bot langsung memakai pre-prompt baru tanpa restart.")
+        return True
+
+    def test_chain(self) -> None:
+        if not self.save_prompt():
+            return
+        messages = self._build_test_messages(self.v_test_input.get())
+        llm_copy = dict(self.llm)
+        llm_copy["engines"] = [engine.normalize(item) for item in self.engines]
+        self.v_prompt_status.set("Menguji rantai sumber AI aktif...")
+
+        def work() -> None:
+            started = time.monotonic()
+            try:
+                answer, source = engine.generate(
+                    llm_copy,
+                    messages,
+                    float(llm_copy.get("temperature", 0.7)),
+                    int(llm_copy.get("max_tokens", 300)),
+                )
+                elapsed = time.monotonic() - started
+                self.after(0, lambda: self._done_chain_test(source, answer, elapsed, None))
+            except Exception as exc:
+                elapsed = time.monotonic() - started
+                self.after(0, lambda e=exc: self._done_chain_test("", None, elapsed, str(e)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _done_chain_test(self, source: str, answer: str | None, elapsed: float, error: str | None) -> None:
+        if not self.winfo_exists():
+            return
+        if error:
+            self.v_prompt_status.set(f"Gagal ({elapsed:.1f} dtk): {error[:160]}")
+            messagebox.showerror("Tes rantai AI gagal", error[:1500], parent=self)
+        else:
+            self.v_prompt_status.set(f"Berhasil dijawab oleh {source} ({elapsed:.1f} dtk).")
+            messagebox.showinfo(
+                "Tes rantai AI berhasil",
+                f"Sumber yang menjawab: {source} ({elapsed:.1f} dtk)\n\nOutput AI:\n{answer[:1500]}",
+                parent=self,
+            )
+
+
+class EngineEditDialog(tk.Toplevel):
+    """Dialog to add or edit a single AI engine entry."""
+
+    def __init__(self, parent: "AIDialog", index: int | None = None) -> None:
+        super().__init__(parent)
+        self.parent = parent
+        self.index = index
+        data = (
+            engine.normalize(dict(parent.engines[index]))
+            if index is not None
+            else engine.normalize({"preset": "groq", "enabled": True})
+        )
+        self._args = list(data.get("args") or [])
+        self.title("Ubah sumber AI" if index is not None else "Tambah sumber AI")
+        self.geometry("600x490")
+        self.transient(parent)
+        self.grab_set()
+
+        self.labels = {engine.PRESETS[key]["label"]: key for key in engine.PRESETS}
+        preset_label = engine.PRESETS.get(data["preset"], {}).get(
+            "label", engine.PRESETS["kustom"]["label"]
+        )
+        self.v_preset_label = tk.StringVar(value=preset_label)
+        self.v_custom_label = tk.StringVar(value=data["label"])
+        self.v_type = tk.StringVar(value=data["type"])
+        self.v_base = tk.StringVar(value=data["base_url"])
+        self.v_model = tk.StringVar(value=data["model"])
+        self.v_command = tk.StringVar(value=data["command"])
+        self.v_key_env = tk.StringVar(value=data.get("key_env") or "")
+        self.v_key = tk.StringVar(value=data.get("api_key") or "")
+        self.v_show_key = tk.BooleanVar(value=False)
+        self.v_enabled = tk.BooleanVar(value=bool(data.get("enabled", True)))
+        self.v_interval = tk.StringVar(value=f"{float(data.get('min_interval') or 0):g}")
+        self.v_timeout = tk.StringVar(value=str(int(data.get("timeout") or 40)))
+        self.v_key_hint = tk.StringVar(value="")
+
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(1, weight=1)
+
+        ttk.Label(outer, text="Preset sumber:").grid(row=0, column=0, sticky="w")
+        box = ttk.Combobox(
+            outer, textvariable=self.v_preset_label, values=list(self.labels), state="readonly", width=36
+        )
+        box.grid(row=0, column=1, sticky="w", padx=(8, 0))
+        box.bind("<<ComboboxSelected>>", self.on_preset)
+
+        ttk.Label(outer, text="Label tampilan:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(outer, textvariable=self.v_custom_label).grid(
+            row=1, column=1, sticky="ew", padx=(8, 0), pady=(8, 0)
+        )
+
+        ttk.Label(outer, text="Tipe:").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        ttk.Combobox(
+            outer, textvariable=self.v_type, values=["api", "local", "cli"], state="readonly", width=12
+        ).grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(outer, text="Model:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(outer, textvariable=self.v_model).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(outer, text="Base URL:").grid(row=4, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(outer, textvariable=self.v_base).grid(row=4, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(outer, text="Perintah CLI:").grid(row=5, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(outer, textvariable=self.v_command).grid(row=5, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(outer, text="Nama Env (.env, opsional):").grid(row=6, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(outer, textvariable=self.v_key_env).grid(row=6, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(outer, text="API Key:").grid(row=7, column=0, sticky="w", pady=(8, 0))
+        key_row = ttk.Frame(outer)
+        key_row.grid(row=7, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        self.entry_key = ttk.Entry(key_row, textvariable=self.v_key, show="*")
+        self.entry_key.pack(side="left", fill="x", expand=True)
+        ttk.Checkbutton(
+            key_row, text="Tampilkan", variable=self.v_show_key, command=self._toggle_key
+        ).pack(side="left", padx=(8, 0))
+
+        ttk.Label(outer, text="Jeda min antar pesan (detik):").grid(row=8, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(outer, textvariable=self.v_interval, width=8).grid(
+            row=8, column=1, sticky="w", padx=(8, 0), pady=(8, 0)
+        )
+
+        ttk.Label(outer, text="Timeout (detik):").grid(row=9, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(outer, textvariable=self.v_timeout, width=8).grid(
+            row=9, column=1, sticky="w", padx=(8, 0), pady=(8, 0)
+        )
+
+        ttk.Checkbutton(outer, text="Aktif", variable=self.v_enabled).grid(
+            row=10, column=0, columnspan=2, sticky="w", pady=(10, 0)
+        )
+
+        buttons = ttk.Frame(outer)
+        buttons.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(12, 0))
+        ttk.Button(buttons, text="Simpan", command=self.save).pack(side="left")
+        ttk.Button(buttons, text="Batal", command=self.destroy).pack(side="left", padx=8)
+        ttk.Label(outer, textvariable=self.v_key_hint, foreground="#555555", wraplength=560).grid(
+            row=12, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        )
+        self.v_key_env.trace_add("write", lambda *_: self._refresh_key_hint())
+        self.v_type.trace_add("write", lambda *_: self._refresh_key_hint())
+        self._refresh_key_hint()
+
+    def _toggle_key(self) -> None:
+        self.entry_key.configure(show="" if self.v_show_key.get() else "*")
+
+    def _refresh_key_hint(self) -> None:
+        kind = self.v_type.get()
+        env_name = self.v_key_env.get().strip()
+        if kind in ("cli", "local"):
+            self.v_key_hint.set("Tipe cli/local tidak memerlukan API key (kecuali jika butuh manual).")
+            return
+        if not env_name:
+            self.v_key_hint.set(
+                "Nama Env kosong: API Key di atas akan disimpan & dipakai langsung (tanpa .env)."
+            )
+            return
+        if read_env().get(env_name):
+            self.v_key_hint.set(
+                f"{env_name} sudah tersimpan di .env. Kosongkan API Key jika tidak ingin mengubah, "
+                "atau kosongkan Nama Env untuk menyimpan API Key langsung."
+            )
+        else:
+            self.v_key_hint.set(
+                f"{env_name} belum terisi di .env. Masukkan API Key di atas (atau kosongkan Nama Env untuk simpan langsung)."
+            )
+
+    def on_preset(self, _event=None) -> None:
+        key = self.labels.get(self.v_preset_label.get(), "kustom")
+        preset = engine.PRESETS.get(key, {})
+        if not preset:
+            return
+        self.v_custom_label.set(preset.get("label") or key)
+        self.v_type.set(preset.get("type", "api"))
+        self.v_base.set(preset.get("base_url", ""))
+        self.v_model.set(preset.get("model", ""))
+        self.v_command.set(preset.get("command", ""))
+        self.v_key_env.set(preset.get("key_env", "") or "")
+        self._args = list(preset.get("args") or [])
+        self.v_interval.set(f"{float(preset.get('min_interval') or 0):g}")
+        self.v_timeout.set(str(int(preset.get("timeout") or (90 if preset.get("type") == "cli" else 40))))
+        self._refresh_key_hint()
+
+    def save(self) -> None:
+        key_name = self.labels.get(self.v_preset_label.get(), "kustom")
+        try:
+            interval = float(self.v_interval.get() or 0)
+            timeout = int(float(self.v_timeout.get() or 40))
+            if interval < 0 or timeout < 5:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror(
+                "Nilai tidak valid",
+                "Interval minimal 0 dan timeout minimal 5 detik.",
+                parent=self,
+            )
+            return
+        env_name = self.v_key_env.get().strip()
+        key_value = self.v_key.get().strip()
+        direct_key = ""
+        if env_name:
+            if key_value:
+                write_env_value(env_name, key_value)
+        else:
+            direct_key = key_value
+
+        item = engine.normalize(
+            {
+                "preset": key_name,
+                "label": self.v_custom_label.get().strip() or key_name,
+                "type": self.v_type.get(),
+                "base_url": self.v_base.get().strip(),
+                "model": self.v_model.get().strip(),
+                "command": self.v_command.get().strip(),
+                "key_env": env_name,
+                "api_key": direct_key,
+                "args": self._args,
+                "enabled": bool(self.v_enabled.get()),
+                "timeout": timeout,
+                "min_interval": interval,
+            }
+        )
+        if item["type"] == "api" and (not item["base_url"] or not item["model"]):
+            messagebox.showerror("Belum lengkap", "Base URL dan model wajib untuk tipe api.", parent=self)
+            return
+        if item["type"] == "cli" and not item["command"]:
+            messagebox.showerror("Belum lengkap", "Perintah CLI wajib diisi.", parent=self)
+            return
+        if self.index is None:
+            self.parent.engines.append(item)
+        else:
+            self.parent.engines[self.index] = item
+        self.parent.persist_engines()
+        self.parent.refresh_engines()
+        self.destroy()
+
+
+class CheckDialog(tk.Toplevel):
+    """System readiness inventory dialog."""
+
+    def __init__(self, app) -> None:
+        super().__init__(app.root)
+        self.title("Cek sistem")
+        self.geometry("720x420")
+        self.transient(app.root)
+        outer = ttk.Frame(self, padding=12)
+        outer.pack(fill="both", expand=True)
+        self.text = tk.Text(outer, wrap="word", font=("Consolas", 9), state="disabled")
+        bar = ttk.Scrollbar(outer, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=bar.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.show("Memeriksa...")
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def show(self, body: str) -> None:
+        if not self.winfo_exists():
+            return
+        self.text.configure(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", body)
+        self.text.configure(state="disabled")
+
+    def work(self) -> None:
+        lines = ["Sumber AI (urutan diatur di tombol 'Pilih Sumber AI...'):", "=" * 56]
+        for row in engine.inventory():
+            lines.append(f"{row['state']:<14} {row['label']}  [{row['type']}]")
+            if row["note"]:
+                lines.append(f"{'':<14} {row['note']}")
+        lines.append("")
+        lines.append("Catatan: ini hanya membaca pemasangan, login, dan server lokal.")
+        lines.append("Tidak ada pesan berbayar yang dikirim saat pengecekan.")
+        self.after(0, lambda: self.show("\n".join(lines)))
+
+
+class AccountDialog(tk.Toplevel):
+    """Manage logged-in Telegram account: view info, verify session, logout/switch."""
+
+    def __init__(self, app) -> None:
+        super().__init__(app.root)
+        self.app = app
+        self.title("Kelola Akun Telegram")
+        self.geometry("500x330")
+        self.resizable(False, False)
+        self.transient(app.root)
+        self.grab_set()
+
+        outer = ttk.Frame(self, padding=14)
+        outer.pack(fill="both", expand=True)
+
+        self.v_state = tk.StringVar()
+        self.v_name = tk.StringVar()
+        self.v_user = tk.StringVar()
+        self.v_id = tk.StringVar()
+        self.v_phone = tk.StringVar()
+        self.v_session = tk.StringVar()
+        self.v_note = tk.StringVar()
+
+        info = ttk.LabelFrame(outer, text="Status Akun", padding=10)
+        info.pack(fill="x")
+        info.columnconfigure(1, weight=1)
+
+        rows = [
+            ("Status:", self.v_state),
+            ("Nama:", self.v_name),
+            ("Username:", self.v_user),
+            ("User ID:", self.v_id),
+            ("Nomor HP:", self.v_phone),
+            ("File Sesi:", self.v_session),
+        ]
+        for idx, (lbl, var) in enumerate(rows):
+            ttk.Label(info, text=lbl, width=12).grid(row=idx, column=0, sticky="w", pady=2)
+            label = ttk.Label(info, textvariable=var, font=("Segoe UI", 9, "bold" if idx == 0 else "normal"))
+            label.grid(row=idx, column=1, sticky="w", pady=2)
+            if idx == 0:
+                self.lbl_state = label
+
+        btns = ttk.Frame(outer)
+        btns.pack(fill="x", pady=(12, 0))
+        self.btn_login = ttk.Button(btns, text="Login Akun", command=self.do_login)
+        self.btn_login.pack(side="left")
+        self.btn_check = ttk.Button(btns, text="Cek Sesi", command=self.do_check)
+        self.btn_check.pack(side="left", padx=6)
+        self.btn_logout = ttk.Button(btns, text="Logout / Ganti Akun", command=self.do_logout)
+        self.btn_logout.pack(side="left")
+        ttk.Button(btns, text="Tutup", command=self.destroy).pack(side="right")
+
+        ttk.Label(outer, textvariable=self.v_note, foreground="#555555", wraplength=460).pack(
+            anchor="w", pady=(10, 0)
+        )
+        self.refresh()
+
+    def refresh(self) -> None:
+        st = get_account_status(self.app.cfg)
+        bot_running = self.app.is_bot_running()
+        if st["logged_in"]:
+            self.v_state.set("Terhubung (sesi aktif)")
+            self.lbl_state.configure(foreground="#1a7f37")
+            self.v_name.set(st["name"] or "(Klik 'Cek Sesi' untuk muat nama)")
+            self.v_user.set(f"@{st['username']}" if st["username"] else "-")
+            self.v_id.set(str(st["id"] or "-"))
+            self.v_phone.set(st["phone"] or "-")
+            self.v_session.set(f"{st['session_name']}.session (ada)")
+            self.btn_login.configure(state="disabled")
+            self.btn_check.configure(state="disabled" if bot_running else "normal")
+            self.btn_logout.configure(state="normal")
+            if bot_running:
+                self.v_note.set(
+                    "Bot sedang berjalan. Tombol Login dinonaktifkan karena sudah ada akun aktif; "
+                    "hentikan bot atau klik 'Logout / Ganti Akun' untuk mengganti akun."
+                )
+            else:
+                self.v_note.set(
+                    "Akun sudah login. Tombol Login dinonaktifkan agar tidak bentrok dengan sesi aktif. "
+                    "Gunakan 'Logout / Ganti Akun' untuk beralih ke akun lain."
+                )
+        else:
+            self.v_state.set("Belum login")
+            self.lbl_state.configure(foreground="#b3261e")
+            self.v_name.set("-")
+            self.v_user.set("-")
+            self.v_id.set("-")
+            self.v_phone.set(st["phone"] or "-")
+            self.v_session.set(f"{st['session_name']}.session (belum ada)")
+            self.btn_login.configure(state="normal")
+            self.btn_check.configure(state="disabled")
+            self.btn_logout.configure(state="disabled")
+            self.v_note.set("Belum ada sesi login Telegram. Klik 'Login Akun' untuk masuk.")
+
+    def do_login(self) -> None:
+        self.destroy()
+        self.app.open_login_window()
+
+    def do_check(self) -> None:
+        if self.app.is_bot_running():
+            messagebox.showinfo("Bot sedang berjalan", "Hentikan bot dulu sebelum cek sesi.", parent=self)
+            return
+        st = get_account_status(self.app.cfg)
+        env_data = read_env()
+        self.btn_check.configure(state="disabled")
+        self.v_note.set("Memeriksa sesi ke Telegram...")
+
+        def work() -> None:
+            import asyncio
+            from pyrogram import Client
+
+            async def probe():
+                client = Client(
+                    st["session_name"],
+                    api_id=int(env_data["API_ID"]),
+                    api_hash=env_data["API_HASH"],
+                    workdir=str(BASE),
+                    no_updates=True,
+                )
+                await client.connect()
+                try:
+                    me = await client.get_me()
+                    return {
+                        "id": me.id,
+                        "name": " ".join(filter(None, [me.first_name, me.last_name])).strip(),
+                        "username": me.username or "",
+                        "phone": env_data.get("PHONE", ""),
+                        "session_name": st["session_name"],
+                    }
+                finally:
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+
+            loop = asyncio.new_event_loop()
+            try:
+                info = loop.run_until_complete(probe())
+                save_account_info(info)
+                self.after(0, lambda: self._done_check(info, None))
+            except Exception as exc:
+                self.after(0, lambda e=exc: self._done_check(None, str(e)))
+            finally:
+                loop.close()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _done_check(self, info: dict | None, error: str | None) -> None:
+        if not self.winfo_exists():
+            return
+        self.refresh()
+        self.app.refresh_account()
+        if error:
+            self.v_note.set(f"Sesi gagal dicek: {error[:140]}")
+            messagebox.showerror("Sesi bermasalah", f"Gagal memeriksa sesi:\n\n{error}", parent=self)
+        else:
+            self.v_note.set("Sesi valid dan terhubung ke Telegram.")
+
+    def do_logout(self) -> None:
+        if self.app.is_bot_running():
+            if not messagebox.askyesno(
+                "Hentikan bot?",
+                "Bot masih berjalan. Hentikan bot lalu logout dari akun Telegram ini?",
+                parent=self,
+            ):
+                return
+            self.v_note.set("Menghentikan bot sebelum logout...")
+            self.btn_logout.configure(state="disabled")
+            self.app.stop_bot(on_done=self._perform_logout)
+            return
+        if not messagebox.askyesno(
+            "Logout / Ganti Akun",
+            "Hapus sesi Telegram yang tersimpan agar bisa login akun lain?",
+            parent=self,
+        ):
+            return
+        self._perform_logout()
+
+    def _perform_logout(self) -> None:
+        if not self.winfo_exists():
+            return
+        st = get_account_status(self.app.cfg)
+        env_data = read_env()
+        self.btn_logout.configure(state="disabled")
+        self.v_note.set("Melakukan logout sesi Telegram...")
+
+        def work() -> None:
+            if st["has_creds"] and st["has_session"]:
+                import asyncio
+                from pyrogram import Client
+
+                async def revoke():
+                    client = Client(
+                        st["session_name"],
+                        api_id=int(env_data["API_ID"]),
+                        api_hash=env_data["API_HASH"],
+                        workdir=str(BASE),
+                        no_updates=True,
+                    )
+                    await client.connect()
+                    try:
+                        await client.log_out()
+                    finally:
+                        try:
+                            await client.disconnect()
+                        except Exception:
+                            pass
+
+                loop = asyncio.new_event_loop()
+                try:
+                    loop.run_until_complete(revoke())
+                except Exception:
+                    pass
+                finally:
+                    loop.close()
+
+            for suffix in (".session", ".session-journal", ".session-wal", ".session-shm"):
+                try:
+                    (BASE / f"{st['session_name']}{suffix}").unlink(missing_ok=True)
+                except OSError:
+                    pass
+            clear_account_info()
+            self.after(0, self._done_logout)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _done_logout(self) -> None:
+        if not self.winfo_exists():
+            return
+        self.refresh()
+        self.app.refresh_account()
+        if messagebox.askyesno(
+            "Logout berhasil",
+            "Sesi akun lama sudah dihapus. Ingin login dengan akun baru sekarang?",
+            parent=self,
+        ):
+            self.destroy()
+            self.app.open_login_window()

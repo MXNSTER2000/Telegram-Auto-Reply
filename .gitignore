@@ -1,0 +1,33 @@
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Secrets, konfigurasi lokal & sesi Telegram
+.env
+.env.*
+!.env.example
+config.json
+*.session
+*.session-*
+
+# Runtime & logs
+autoreply.log
+*.log
+bot.pid
+bot.stop
+gui.pid
+account.json
+
+# OS / Editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/

@@ -1,0 +1,2 @@
+kurigram==2.2.28
+tgcrypto==1.2.5

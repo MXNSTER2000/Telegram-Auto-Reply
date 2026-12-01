@@ -1,0 +1,409 @@
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+from pyrogram import Client, filters
+from pyrogram.handlers import MessageHandler
+from pyrogram.errors import FloodWait
+
+import engine
+from envutil import as_int, env, load_env, setup_console
+
+BASE = Path(__file__).resolve().parent
+CONFIG_PATH = BASE / "config.json"
+CONFIG_EXAMPLE_PATH = BASE / "config.example.json"
+ACCOUNT_PATH = BASE / "account.json"
+PID_PATH = BASE / "bot.pid"
+STOP_PATH = BASE / "bot.stop"
+
+logger = logging.getLogger("autoreply")
+
+_config_cache = {"mtime": 0.0, "data": None}
+
+
+def ensure_config() -> None:
+    if not CONFIG_PATH.exists() and CONFIG_EXAMPLE_PATH.exists():
+        CONFIG_PATH.write_text(CONFIG_EXAMPLE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+
+
+def load_config() -> dict:
+    ensure_config()
+    mtime = CONFIG_PATH.stat().st_mtime if CONFIG_PATH.exists() else 0.0
+    if _config_cache["data"] is None or mtime != _config_cache["mtime"]:
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                _config_cache["data"] = json.load(f)
+            _config_cache["mtime"] = mtime
+            logger.info("Konfigurasi dimuat ulang.")
+        except (OSError, json.JSONDecodeError) as exc:
+            if _config_cache["data"] is not None:
+                logger.warning("Gagal memuat config.json (%s); memakai cache terakhir.", exc)
+                return _config_cache["data"]
+            raise
+    return _config_cache["data"]
+
+
+def setup_logging() -> None:
+    logger.setLevel(logging.INFO)
+    logger.handlers.clear()
+    fmt = logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S")
+    if sys.stdout is not None:
+        console = logging.StreamHandler(sys.stdout)
+        console.setFormatter(fmt)
+        logger.addHandler(console)
+    file_handler = logging.FileHandler(BASE / "autoreply.log", encoding="utf-8")
+    file_handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)s  %(message)s"))
+    logger.addHandler(file_handler)
+
+
+def normalize_pattern(pattern) -> list[str]:
+    if isinstance(pattern, str):
+        return [pattern]
+    if isinstance(pattern, list):
+        return [str(p) for p in pattern]
+    return []
+
+
+def matches(rule: dict, text: str) -> bool:
+    kind = rule.get("type", "keyword")
+    patterns = normalize_pattern(rule.get("pattern", []))
+    lowered = text.lower().strip()
+
+    if kind in ("any", "ai"):
+        return True
+    if not lowered:
+        return False
+    if kind == "exact":
+        return any(lowered == p.lower().strip() for p in patterns)
+    if kind == "contains":
+        return any(p.lower() in lowered for p in patterns)
+    if kind == "startswith":
+        return any(lowered.startswith(p.lower()) for p in patterns)
+    if kind == "regex":
+        for p in patterns:
+            try:
+                if re.search(p, text, re.IGNORECASE):
+                    return True
+            except re.error as exc:
+                logger.warning("Regex tidak valid di aturan '%s': %s", rule.get("name"), exc)
+        return False
+    for p in patterns:
+        p = p.strip()
+        if not p:
+            continue
+        if re.search(rf"(?<!\w){re.escape(p)}(?!\w)", text, re.IGNORECASE):
+            return True
+    return False
+
+
+def pick_rule(config: dict, text: str, in_group: bool, mode: str = "both") -> dict | None:
+    rules = [r for r in config.get("rules", []) if r.get("enabled", True)]
+    if mode == "ai":
+        rules = [r for r in rules if r.get("type") == "ai"]
+    elif mode == "premade":
+        rules = [r for r in rules if r.get("type") != "ai"]
+    else:
+        rules = [r for r in rules if r.get("type") != "ai"] + [
+            r for r in rules if r.get("type") == "ai"]
+    for rule in rules:
+        if in_group and rule.get("type", "keyword") in ("any", "ai"):
+            continue
+        if matches(rule, text):
+            return rule
+    return None
+
+
+DEFAULT_SYSTEM_PROMPT = (
+    "Kamu membalas pesan Telegram atas nama pemilik akun ini. "
+    "Jawab singkat, ramah, dan sopan dalam Bahasa Indonesia (kecuali pesan masuk "
+    "memakai bahasa lain). Jangan mengarang informasi yang tidak kamu ketahui; "
+    "jika perlu, katakan akan dibalas manual nanti. Jangan sebut bahwa kamu AI "
+    "kecuali ditanya langsung. Maksimal 3 kalimat."
+)
+
+
+def build_system_prompt(llm: dict, rule: dict) -> str:
+    parts = [str(llm.get("system_prompt") or DEFAULT_SYSTEM_PROMPT).strip()]
+    knowledge = str(llm.get("knowledge") or "").strip()
+    if knowledge:
+        parts.append("Informasi yang boleh kamu pakai:\n" + knowledge)
+    hint = str(rule.get("prompt") or "").strip()
+    if hint:
+        parts.append("Instruksi khusus untuk pesan ini: " + hint)
+    return "\n\n".join(parts)
+
+
+def chat_label(message) -> str:
+    chat = message.chat
+    if chat.username:
+        return f"@{chat.username}"
+    name = " ".join(filter(None, [chat.first_name, chat.last_name])) or chat.title or "?"
+    return f"{name} ({chat.id})"
+
+
+def excerpt(text, limit: int = 160) -> str:
+    flat = " ".join(str(text or "").split())
+    if len(flat) > limit:
+        flat = flat[: limit - 3] + "..."
+    return f'"{flat}"'
+
+
+async def reply_later(message, text: str, delay_range) -> float:
+    low, high = (list(delay_range or [0, 0]) + [0, 0])[:2]
+    low = max(0.0, float(low))
+    high = max(low, float(high))
+    delay = random.uniform(low, high) if high > 0 else 0.0
+    if delay > 0:
+        await asyncio.sleep(delay)
+    for attempt in (1, 2):
+        try:
+            await message.reply_text(text)
+            return delay
+        except FloodWait as exc:
+            if attempt == 2:
+                raise
+            logger.warning("Kena batas Telegram, menunggu %s detik.", exc.value)
+            await asyncio.sleep(exc.value + 1)
+    return delay
+
+
+def build_app(config: dict) -> Client:
+    api_id = as_int("API_ID")
+    api_hash = env("API_HASH")
+    if not api_id or not api_hash:
+        logger.error("API_ID / API_HASH kosong. Isi file .env lalu jalankan login.bat sekali.")
+        sys.exit(1)
+
+    session_name = config.get("session_name", "autoreply")
+    if not (BASE / f"{session_name}.session").exists():
+        logger.error("Belum ada sesi login (%s.session). Jalankan login.bat dulu.", session_name)
+        sys.exit(1)
+
+    app = Client(session_name, api_id=api_id, api_hash=api_hash, workdir=str(BASE))
+    last_reply: dict[int, float] = {}
+    seen: dict[int, set[int]] = {}
+    histories: dict[int, deque] = {}
+    in_flight: set[int] = set()
+
+    async def handle(client: Client, message) -> None:
+        config = load_config()
+        in_group = message.chat.type.name != "PRIVATE"
+
+        if in_group and not config.get("reply_in_groups", False):
+            return
+        if config.get("ignore_bots", True) and message.from_user and message.from_user.is_bot:
+            return
+        if config.get("ignore_service_messages", True) and message.service is not None:
+            return
+        if client.me and message.chat.id == client.me.id:
+            return
+
+        user_id = message.from_user.id if message.from_user else message.chat.id
+        if user_id in set(config.get("blacklist_user_ids", [])):
+            return
+
+        chat_seen = seen.setdefault(message.chat.id, set())
+        if message.id in chat_seen:
+            return
+        chat_seen.add(message.id)
+        if len(chat_seen) > 500:
+            seen[message.chat.id] = set(sorted(chat_seen)[-200:])
+
+        label = chat_label(message)
+        scope = "Grup" if in_group else "Privat"
+        text = message.text or message.caption or ""
+        mode = str(config.get("reply_mode") or "both").strip().lower()
+        if mode not in ("premade", "ai", "both"):
+            mode = "both"
+        rule = pick_rule(config, text, in_group, mode)
+        if not rule:
+            if text.strip():
+                logger.info("[LEWATI] %s (%s) | tidak ada aturan cocok (mode=%s) | input=%s",
+                            label, scope, mode, excerpt(text, 120))
+            return
+
+        use_ai = rule.get("type") == "ai" or bool(rule.get("ai"))
+        if use_ai and not text.strip():
+            logger.info("[LEWATI] %s (%s) | pesan kosong/media untuk aturan AI '%s'.",
+                        label, scope, rule.get("name", "?"))
+            return
+
+        if message.chat.id in in_flight:
+            return
+
+        cooldown = float(config.get("cooldown_seconds", 0))
+        now = time.monotonic()
+        if cooldown > 0 and message.chat.id in last_reply:
+            elapsed = now - last_reply[message.chat.id]
+            if elapsed < cooldown:
+                logger.info("[LEWATI] %s | masih jeda cooldown (%.0f/%.0f dtk).",
+                            label, cooldown - elapsed, cooldown)
+                return
+
+        in_flight.add(message.chat.id)
+        try:
+            logger.info("[MASUK]  %s (%s) <- %s", label, scope, excerpt(text, 240))
+            logger.info("[ATURAN] '%s' (tipe=%s, mode=%s)",
+                        rule.get("name", "?"), rule.get("type", "keyword"), mode)
+
+            reply_text = str(rule.get("reply") or "").strip()
+            reply_kind = "PREMADE"
+            history = None
+            user_prompt = text[:2000]
+
+            if use_ai:
+                llm = config.get("llm") or {}
+                if not llm.get("enabled", False):
+                    logger.info("[AI FALLBACK] LLM nonaktif di pengaturan; pakai balasan cadangan.")
+                    reply_text = reply_text or str(llm.get("fallback") or "").strip()
+                    reply_kind = "CADANGAN"
+                else:
+                    history = histories.setdefault(
+                        message.chat.id,
+                        deque(maxlen=max(2, int(llm.get("history_messages", 6))) * 2),
+                    )
+                    messages = [{"role": "system", "content": build_system_prompt(llm, rule)}]
+                    messages.extend(history)
+                    messages.append({"role": "user", "content": user_prompt})
+                    active_engines = sum(
+                        1 for e in llm.get("engines") or []
+                        if engine.normalize(e).get("enabled", True)
+                    )
+                    logger.info("[AI]     Meminta balasan (riwayat=%d pesan, sumber aktif=%d)",
+                                len(history), active_engines)
+                    started = time.monotonic()
+                    try:
+                        generated, source = await asyncio.to_thread(
+                            engine.generate, llm, messages,
+                            float(llm.get("temperature", 0.7)),
+                            int(llm.get("max_tokens", 300)),
+                            logger,
+                        )
+                        if generated:
+                            reply_text = generated
+                            reply_kind = "AI"
+                            logger.info("[AI OK]  Sumber: %s | %.1f dtk | %d karakter",
+                                        source, time.monotonic() - started, len(reply_text))
+                        else:
+                            logger.warning("[AI FALLBACK] Jawaban AI kosong; pakai balasan cadangan.")
+                            reply_text = reply_text or str(llm.get("fallback") or "").strip()
+                            reply_kind = "CADANGAN"
+                    except Exception as exc:
+                        logger.error("[AI FALLBACK] Gagal (%.1f dtk): %s",
+                                     time.monotonic() - started, exc)
+                        reply_text = reply_text or str(llm.get("fallback") or "").strip()
+                        reply_kind = "CADANGAN"
+
+            if not reply_text:
+                logger.info("[LEWATI] %s | balasan kosong.", label)
+                return
+
+            logger.info("[KELUAR] %s [%s] -> %s", label, reply_kind, excerpt(reply_text, 240))
+            try:
+                delay = await reply_later(message, reply_text, config.get("delay_seconds"))
+                last_reply[message.chat.id] = time.monotonic()
+                if reply_kind == "AI" and history is not None:
+                    history.append({"role": "user", "content": user_prompt})
+                    history.append({"role": "assistant", "content": reply_text})
+                logger.info("[TERKIRIM] %s (delay=%.1f dtk)", label, delay)
+            except Exception as exc:
+                logger.error("[GAGAL]  %s -> %s", label, exc)
+        finally:
+            in_flight.discard(message.chat.id)
+
+    async def private_handler(client: Client, message) -> None:
+        await handle(client, message)
+
+    async def group_handler(client: Client, message) -> None:
+        await handle(client, message)
+
+    app.add_handler(MessageHandler(private_handler, filters.private & ~filters.me & ~filters.service))
+    app.add_handler(MessageHandler(group_handler, filters.group & ~filters.me & ~filters.service))
+    return app
+
+
+async def run_bot() -> None:
+    setup_console()
+    setup_logging()
+    STOP_PATH.unlink(missing_ok=True)
+    PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        load_env(str(BASE / ".env"))
+
+        config = load_config()
+        app = build_app(config)
+
+        enabled = [r.get("name") for r in config.get("rules", []) if r.get("enabled", True)]
+        labels = {"premade": "Premade saja", "ai": "AI saja", "both": "Premade + AI"}
+        mode = str(config.get("reply_mode") or "both").strip().lower()
+        logger.info("Mode balasan: %s.", labels.get(mode, mode))
+        logger.info("Auto-reply aktif. Aturan: %s", ", ".join(enabled) or "(tidak ada)")
+        logger.info("Jeda per chat: %s detik. Grup: %s.", config.get("cooldown_seconds", 0),
+                    "ya" if config.get("reply_in_groups") else "tidak")
+        llm = config.get("llm") or {}
+        if llm.get("enabled"):
+            active = []
+            for raw_eng in llm.get("engines") or []:
+                eng = engine.normalize(raw_eng)
+                if eng.get("enabled", True):
+                    detail = eng["model"] or eng["command"] or eng["type"]
+                    active.append(f"{eng['label']} [{detail}]")
+            logger.info("AI aktif (%d sumber): %s", len(active), ", ".join(active) or "(legacy/kosong)")
+        else:
+            logger.info("AI nonaktif; hanya balasan premade/cadangan.")
+
+        async with app:
+            me = await app.get_me()
+            full_name = " ".join(filter(None, [me.first_name, me.last_name]))
+            try:
+                ACCOUNT_PATH.write_text(
+                    json.dumps(
+                        {
+                            "id": me.id,
+                            "name": full_name,
+                            "username": me.username or "",
+                            "phone": env("PHONE"),
+                            "session_name": config.get("session_name", "autoreply"),
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            logger.info("Masuk sebagai %s (@%s). Tekan Ctrl+C untuk berhenti.",
+                        full_name, me.username or "-")
+            while not STOP_PATH.exists():
+                await asyncio.sleep(1)
+            STOP_PATH.unlink(missing_ok=True)
+            logger.info("Auto-reply dihentikan.")
+    except SystemExit:
+        raise
+    except Exception:
+        logger.exception("Bot berhenti karena error tak terduga:")
+        raise
+    finally:
+        try:
+            if PID_PATH.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                PID_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def main() -> None:
+    asyncio.run(run_bot())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nAuto-reply dihentikan.")
