@@ -6,9 +6,12 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+import autoreply
 import engine
 from dialogs import (
     AIDialog,
+    AIPromptPanel,
+    AISourcesPanel,
     AccountDialog,
     CheckDialog,
     DEFAULT_PROMPT,
@@ -31,6 +34,17 @@ STOP_PATH = BASE / "bot.stop"
 LOG_PATH = BASE / "autoreply.log"
 
 RULE_TYPES = ["keyword", "exact", "contains", "startswith", "regex", "any", "ai"]
+RULE_TYPE_HINTS = {
+    "keyword": "Cocok jika kata kunci muncul sebagai kata utuh (tidak sensitif huruf besar/kecil).",
+    "exact": "Cocok jika seluruh teks pesan persis sama dengan salah satu kata kunci.",
+    "contains": "Cocok jika kata kunci terdapat di bagian mana pun dalam teks pesan.",
+    "startswith": "Cocok jika pesan diawali oleh salah satu kata kunci.",
+    "regex": "Cocok memakai pola Regular Expression (koma tetap dipertahankan utuh).",
+    "any": "Cocok untuk semua pesan masuk (kecuali grup). Cocok dipakai sebagai fallback.",
+    "ai": "Dijawab oleh AI (LLM). Isi kata kunci jika ingin khusus pemicu tertentu, atau kosongkan untuk semua pesan.",
+}
+
+LOG_FILTERS = ["Semua", "Chat (Masuk/Keluar)", "AI", "Error/Peringatan"]
 
 
 def flags_to_mode(use_premade: bool, use_ai: bool) -> str | None:
@@ -110,19 +124,59 @@ def classify_log_line(line: str) -> str | None:
     return None
 
 
+def filter_log_lines(lines: list[str], mode: str) -> list[str]:
+    if mode == "Chat (Masuk/Keluar)":
+        return [
+            ln for ln in lines
+            if any(tag in ln for tag in ("[MASUK]", "[ATURAN]", "[KELUAR]", "[TERKIRIM]", "[LEWATI]"))
+        ]
+    if mode == "AI":
+        return [ln for ln in lines if "[AI" in ln or "AI " in ln]
+    if mode == "Error/Peringatan":
+        return [
+            ln for ln in lines
+            if any(tag in ln for tag in ("ERROR", "WARNING", "[GAGAL]", "[AI FAIL]", "[AI FALLBACK]", "[AI SKIP]"))
+        ]
+    return list(lines)
+
+
+def simulate_rule(cfg: dict, text: str, in_group: bool = False) -> str:
+    """Return a human-readable preview of which rule matches sample text."""
+    mode = str(cfg.get("reply_mode") or "both").strip().lower()
+    if mode not in ("premade", "ai", "both"):
+        mode = "both"
+    rule = autoreply.pick_rule(cfg, text, in_group=in_group, mode=mode)
+    if not rule:
+        return f"Tidak ada aturan cocok (mode={mode}). Pesan tidak akan dibalas."
+    kind = rule.get("type", "keyword")
+    name = rule.get("name", "?")
+    if kind == "ai" or rule.get("ai"):
+        llm = cfg.get("llm") or {}
+        if llm.get("enabled"):
+            return f"Cocok '{name}' ({kind}) -> akan dijawab AI (cadangan: {rule.get('reply') or '-'})"
+        return f"Cocok '{name}' ({kind}, LLM nonaktif) -> cadangan: {rule.get('reply') or '-'}"
+    return f"Cocok '{name}' ({kind}) -> \"{rule.get('reply', '')}\""
+
+
 class App:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.cfg = read_config()
         self.index: int | None = None
         self._log_cache = ""
+        self._log_filter_cache = ""
         self._starting = False
         self._stopping = False
+        self._loading_settings = False
+        self._loading_rule = False
         self.bot_proc: subprocess.Popen | None = None
         self.login_proc: subprocess.Popen | None = None
+
         root.title("Telegram Auto Reply")
-        root.geometry("880x780")
-        root.minsize(780, 680)
+        root.geometry("1040x730")
+        root.minsize(880, 620)
+        root.bind("<Control-s>", self._on_ctrl_s)
+
         self.build()
         self.load_settings()
         self.fill_rules()
@@ -134,146 +188,110 @@ class App:
         outer = ttk.Frame(self.root, padding=10)
         outer.pack(fill="both", expand=True)
 
-        top = ttk.Frame(outer)
-        top.pack(fill="x")
-        ttk.Label(top, text="Status:", font=("Segoe UI", 10)).pack(side="left")
+        # Persistent Header Bar
+        hdr = ttk.Frame(outer)
+        hdr.pack(fill="x", pady=(0, 8))
+        ttk.Label(hdr, text="Status:", font=("Segoe UI", 10)).pack(side="left")
         self.status = tk.StringVar(value="Memeriksa...")
-        self.status_label = ttk.Label(top, textvariable=self.status, font=("Segoe UI", 10, "bold"))
-        self.status_label.pack(side="left", padx=(6, 18))
-        self.btn_start = ttk.Button(top, text="Mulai", command=self.start_bot)
+        self.status_label = ttk.Label(hdr, textvariable=self.status, font=("Segoe UI", 10, "bold"))
+        self.status_label.pack(side="left", padx=(6, 14))
+        self.btn_start = ttk.Button(hdr, text="Mulai", command=self.start_bot)
         self.btn_start.pack(side="left")
-        self.btn_stop = ttk.Button(top, text="Berhenti", command=self.stop_bot)
-        self.btn_stop.pack(side="left", padx=6)
+        self.btn_stop = ttk.Button(hdr, text="Berhenti", command=self.stop_bot)
+        self.btn_stop.pack(side="left", padx=(6, 16))
 
-        self.btn_account = ttk.Button(top, text="Kelola Akun...", command=self.open_account)
+        self.v_hdr_summary = tk.StringVar(value="")
+        ttk.Label(hdr, textvariable=self.v_hdr_summary, foreground="#555555").pack(side="left")
+
+        self.btn_account = ttk.Button(hdr, text="Kelola Akun...", command=self.open_account)
         self.btn_account.pack(side="right")
         self.v_account = tk.StringVar(value="")
-        self.lbl_account = ttk.Label(top, textvariable=self.v_account, font=("Segoe UI", 9, "bold"))
+        self.lbl_account = ttk.Label(hdr, textvariable=self.v_account, font=("Segoe UI", 9, "bold"))
         self.lbl_account.pack(side="right", padx=(0, 10))
-        ttk.Label(top, text="Akun:", font=("Segoe UI", 9)).pack(side="right", padx=(0, 4))
+        ttk.Label(hdr, text="Akun:", font=("Segoe UI", 9)).pack(side="right", padx=(0, 4))
 
-        setf = ttk.LabelFrame(outer, text="Pengaturan dasar", padding=10)
-        setf.pack(fill="x", pady=(10, 0))
-
+        # Shared Tk variables
         self.v_cooldown = tk.StringVar()
         self.v_dmin = tk.StringVar()
         self.v_dmax = tk.StringVar()
         self.v_groups = tk.BooleanVar()
         self.v_bots = tk.BooleanVar()
+        self.v_service = tk.BooleanVar()
         self.v_blacklist = tk.StringVar()
         self.v_premade = tk.BooleanVar()
         self.v_ai = tk.BooleanVar()
         self.v_mode_hint = tk.StringVar(value="")
         self.v_llm_info = tk.StringVar(value="")
+        self.v_primary_ai = tk.StringVar(value="")
 
-        row = ttk.Frame(setf)
-        row.pack(fill="x")
-        ttk.Label(row, text="Jeda per chat (detik):").pack(side="left")
-        ttk.Entry(row, textvariable=self.v_cooldown, width=7).pack(side="left", padx=(4, 18))
-        ttk.Label(row, text="Delay kirim min / maks (detik):").pack(side="left")
-        ttk.Entry(row, textvariable=self.v_dmin, width=5).pack(side="left", padx=(4, 2))
-        ttk.Entry(row, textvariable=self.v_dmax, width=5).pack(side="left", padx=(0, 18))
-        ttk.Button(row, text="Simpan pengaturan", command=self.save_settings).pack(side="left")
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill="both", expand=True)
 
-        row2 = ttk.Frame(setf)
-        row2.pack(fill="x", pady=(8, 0))
-        ttk.Checkbutton(row2, text="Balas juga di grup", variable=self.v_groups).pack(side="left", padx=(0, 20))
-        ttk.Checkbutton(row2, text="Abaikan pesan dari bot", variable=self.v_bots).pack(side="left", padx=(0, 20))
-        ttk.Label(row2, text="Blacklist ID user (pisah koma):").pack(side="left")
-        ttk.Entry(row2, textvariable=self.v_blacklist, width=26).pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self.tab_dash = ttk.Frame(self.notebook, padding=10)
+        self.tab_rules = ttk.Frame(self.notebook, padding=10)
+        self.tab_ai = ttk.Frame(self.notebook, padding=6)
+        self.tab_settings = ttk.Frame(self.notebook, padding=10)
 
-        row3 = ttk.Frame(setf)
-        row3.pack(fill="x", pady=(8, 0))
-        ttk.Label(row3, text="Mode balasan:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 10))
+        self.notebook.add(self.tab_dash, text="Dasbor & Log")
+        self.notebook.add(self.tab_rules, text="Aturan Balasan")
+        self.notebook.add(self.tab_ai, text="Kelola AI & Pre-Prompt")
+        self.notebook.add(self.tab_settings, text="Pengaturan Bot")
+
+        self._build_dash_tab()
+        self._build_rules_tab()
+        self._build_ai_tab()
+        self._build_settings_tab()
+
+    def _build_dash_tab(self) -> None:
+        tab = self.tab_dash
+
+        quick = ttk.LabelFrame(tab, text="Kontrol Cepat (otomatis tersimpan)", padding=10)
+        quick.pack(fill="x")
+
+        r1 = ttk.Frame(quick)
+        r1.pack(fill="x")
+        ttk.Label(r1, text="Mode aktif:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 10))
         ttk.Checkbutton(
-            row3, text="Balasan Premade (aturan)", variable=self.v_premade, command=self.update_mode_hint
-        ).pack(side="left", padx=(0, 16))
+            r1, text="Balasan Premade (aturan)", variable=self.v_premade, command=self._quick_save_mode
+        ).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(
-            row3, text="Balasan AI (LLM)", variable=self.v_ai, command=self.update_mode_hint
-        ).pack(side="left", padx=(0, 12))
-        self.lbl_mode_hint = ttk.Label(row3, textvariable=self.v_mode_hint, foreground="#555555")
+            r1, text="Balasan AI (LLM)", variable=self.v_ai, command=self._quick_save_mode
+        ).pack(side="left", padx=(0, 14))
+        self.lbl_mode_hint = ttk.Label(r1, textvariable=self.v_mode_hint, foreground="#555555")
         self.lbl_mode_hint.pack(side="left")
 
-        row4 = ttk.Frame(setf)
-        row4.pack(fill="x", pady=(8, 0))
-        ttk.Button(row4, text="Pilih Sumber AI...", command=lambda: self.open_ai(tab=0)).pack(side="left")
-        ttk.Button(row4, text="Atur Pre-Prompt & AI...", command=lambda: self.open_ai(tab=1)).pack(
-            side="left", padx=(6, 0)
+        r2 = ttk.Frame(quick)
+        r2.pack(fill="x", pady=(8, 0))
+        ttk.Label(r2, text="Sumber AI Utama (#1):").pack(side="left")
+        self.cmb_primary_ai = ttk.Combobox(
+            r2, textvariable=self.v_primary_ai, state="readonly", width=36
         )
-        ttk.Button(row4, text="Cek sistem", command=self.open_check).pack(side="left", padx=(6, 0))
-        ttk.Label(row4, textvariable=self.v_llm_info, foreground="#555555").pack(side="left", padx=(10, 0))
-
-        rulef = ttk.LabelFrame(outer, text="Aturan balasan", padding=10)
-        rulef.pack(fill="both", expand=True, pady=(10, 0))
-
-        self.tree = ttk.Treeview(rulef, columns=("name", "type", "status"), show="headings", height=5)
-        self.tree.heading("name", text="Nama aturan")
-        self.tree.heading("type", text="Tipe")
-        self.tree.heading("status", text="Status")
-        self.tree.column("name", width=280, anchor="w")
-        self.tree.column("type", width=130, anchor="w")
-        self.tree.column("status", width=110, anchor="w")
-        self.tree.pack(fill="x")
-        self.tree.bind("<<TreeviewSelect>>", self.on_select)
-
-        rbar = ttk.Frame(rulef)
-        rbar.pack(fill="x", pady=(6, 0))
-        ttk.Button(rbar, text="Tambah aturan", command=self.add_rule).pack(side="left")
-        ttk.Button(rbar, text="Hapus aturan", command=self.remove_rule).pack(side="left", padx=6)
-        ttk.Button(rbar, text="Naik", command=lambda: self.move_rule(-1)).pack(side="left", padx=(12, 0))
-        ttk.Button(rbar, text="Turun", command=lambda: self.move_rule(1)).pack(side="left", padx=6)
-
-        ed = ttk.Frame(rulef)
-        ed.pack(fill="both", expand=True, pady=(8, 0))
-        ed.columnconfigure(1, weight=1)
-        ed.rowconfigure(3, weight=1)
-
-        row_top = ttk.Frame(ed)
-        row_top.grid(row=0, column=0, columnspan=2, sticky="ew")
-        row_top.columnconfigure(2, weight=1)
-        self.v_enabled = tk.BooleanVar()
-        ttk.Checkbutton(row_top, text="Aturan aktif", variable=self.v_enabled).grid(row=0, column=0, sticky="w")
-        ttk.Label(row_top, text="Nama:").grid(row=0, column=1, sticky="w", padx=(14, 4))
-        self.v_rule_name = tk.StringVar()
-        ttk.Entry(row_top, textvariable=self.v_rule_name, width=22).grid(row=0, column=2, sticky="ew")
-        ttk.Label(row_top, text="Tipe:").grid(row=0, column=3, sticky="w", padx=(14, 4))
-        self.v_type = tk.StringVar()
-        type_box = ttk.Combobox(row_top, textvariable=self.v_type, values=RULE_TYPES, state="readonly", width=12)
-        type_box.grid(row=0, column=4, sticky="w")
-        type_box.bind("<<ComboboxSelected>>", lambda _e: self._refresh_rule_labels())
-
-        self.v_pattern_lbl = tk.StringVar(value="Kata kunci (pisah koma):")
-        ttk.Label(ed, textvariable=self.v_pattern_lbl).grid(row=1, column=0, sticky="w", pady=(8, 0))
-        self.v_pattern = tk.StringVar()
-        self.ent_pattern = ttk.Entry(ed, textvariable=self.v_pattern)
-        self.ent_pattern.grid(row=1, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
-
-        ttk.Label(ed, text="Instruksi AI khusus aturan:").grid(row=2, column=0, sticky="w", pady=(8, 0))
-        self.v_rule_prompt = tk.StringVar()
-        self.ent_rule_prompt = ttk.Entry(ed, textvariable=self.v_rule_prompt)
-        self.ent_rule_prompt.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
-
-        self.v_reply_lbl = tk.StringVar(value="Balasan:")
-        ttk.Label(ed, textvariable=self.v_reply_lbl).grid(row=3, column=0, sticky="nw", pady=(8, 0))
-        self.txt_reply = tk.Text(ed, height=4, wrap="word", font=("Segoe UI", 9))
-        self.txt_reply.grid(row=3, column=1, sticky="nsew", padx=(8, 0), pady=(8, 0))
-
-        ttk.Button(ed, text="Simpan aturan", command=self.save_rule).grid(
-            row=4, column=1, sticky="e", pady=(8, 0)
+        self.cmb_primary_ai.pack(side="left", padx=(6, 12))
+        self.cmb_primary_ai.bind("<<ComboboxSelected>>", self._quick_select_primary_ai)
+        ttk.Button(r2, text="Kelola AI & Pre-Prompt →", command=lambda: self.notebook.select(2)).pack(
+            side="left"
         )
+        ttk.Button(r2, text="Cek Sistem", command=self.open_check).pack(side="right")
 
-        logf = ttk.LabelFrame(outer, text="Log Aktivitas (Input / Aturan / AI / Output)", padding=6)
+        logf = ttk.LabelFrame(tab, text="Log Aktivitas (Input / Aturan / AI / Output)", padding=8)
         logf.pack(fill="both", expand=True, pady=(10, 0))
 
         log_bar = ttk.Frame(logf)
-        log_bar.pack(fill="x", pady=(0, 4))
+        log_bar.pack(fill="x", pady=(0, 6))
+        ttk.Label(log_bar, text="Filter:").pack(side="left")
+        self.v_log_filter = tk.StringVar(value="Semua")
+        fbox = ttk.Combobox(
+            log_bar, textvariable=self.v_log_filter, values=LOG_FILTERS, state="readonly", width=22
+        )
+        fbox.pack(side="left", padx=(6, 16))
+        fbox.bind("<<ComboboxSelected>>", lambda _e: self.tail_log(force=True))
         self.v_autoscroll = tk.BooleanVar(value=True)
         ttk.Checkbutton(log_bar, text="Auto-scroll", variable=self.v_autoscroll).pack(side="left")
         ttk.Button(log_bar, text="Kosongkan log", command=self.clear_log).pack(side="right")
 
         log_body = ttk.Frame(logf)
         log_body.pack(fill="both", expand=True)
-        self.log = tk.Text(log_body, height=9, wrap="none", state="disabled", font=("Consolas", 9))
+        self.log = tk.Text(log_body, wrap="none", state="disabled", font=("Consolas", 9))
         sb = ttk.Scrollbar(log_body, orient="vertical", command=self.log.yview)
         sbx = ttk.Scrollbar(log_body, orient="horizontal", command=self.log.xview)
         self.log.configure(yscrollcommand=sb.set, xscrollcommand=sbx.set)
@@ -290,59 +308,330 @@ class App:
         self.log.tag_configure("log_warn", foreground="#9a6700")
         self.log.tag_configure("log_err", foreground="#cf222e")
 
+    def _build_rules_tab(self) -> None:
+        paned = ttk.PanedWindow(self.tab_rules, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+
+        left = ttk.LabelFrame(paned, text="Daftar Aturan (urutan prioritas atas → bawah)", padding=8)
+        right = ttk.LabelFrame(paned, text="Editor Aturan", padding=8)
+        paned.add(left, weight=2)
+        paned.add(right, weight=3)
+
+        tree_wrap = ttk.Frame(left)
+        tree_wrap.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(tree_wrap, columns=("name", "type", "status"), show="headings", height=12)
+        self.tree.heading("name", text="Nama aturan")
+        self.tree.heading("type", text="Tipe")
+        self.tree.heading("status", text="Status")
+        self.tree.column("name", width=150, anchor="w")
+        self.tree.column("type", width=80, anchor="w")
+        self.tree.column("status", width=80, anchor="center")
+        sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+        self.tree.bind("<Double-1>", lambda _e: self.toggle_selected_rule())
+
+        rbar = ttk.Frame(left)
+        rbar.pack(fill="x", pady=(8, 0))
+        ttk.Button(rbar, text="+ Tambah", command=self.add_rule).pack(side="left")
+        ttk.Button(rbar, text="Duplikat", command=self.duplicate_rule).pack(side="left", padx=4)
+        ttk.Button(rbar, text="Hapus", command=self.remove_rule).pack(side="left")
+        ttk.Button(rbar, text="Naik", command=lambda: self.move_rule(-1)).pack(side="right")
+        ttk.Button(rbar, text="Turun", command=lambda: self.move_rule(1)).pack(side="right", padx=(0, 4))
+
+        right.columnconfigure(1, weight=1)
+        right.rowconfigure(4, weight=1)
+
+        row_top = ttk.Frame(right)
+        row_top.grid(row=0, column=0, columnspan=2, sticky="ew")
+        row_top.columnconfigure(2, weight=1)
+        self.v_enabled = tk.BooleanVar()
+        ttk.Checkbutton(
+            row_top, text="Aktif", variable=self.v_enabled, command=self._mark_rule_dirty
+        ).grid(row=0, column=0, sticky="w")
+        ttk.Label(row_top, text="Nama:").grid(row=0, column=1, sticky="w", padx=(10, 4))
+        self.v_rule_name = tk.StringVar()
+        ttk.Entry(row_top, textvariable=self.v_rule_name, width=20).grid(row=0, column=2, sticky="ew")
+        ttk.Label(row_top, text="Tipe:").grid(row=0, column=3, sticky="w", padx=(10, 4))
+        self.v_type = tk.StringVar()
+        type_box = ttk.Combobox(row_top, textvariable=self.v_type, values=RULE_TYPES, state="readonly", width=11)
+        type_box.grid(row=0, column=4, sticky="w")
+        type_box.bind("<<ComboboxSelected>>", lambda _e: (self._refresh_rule_labels(), self._mark_rule_dirty()))
+
+        self.v_type_hint = tk.StringVar(value="")
+        ttk.Label(right, textvariable=self.v_type_hint, foreground="#555555", wraplength=480).grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(6, 0)
+        )
+
+        self.v_pattern_lbl = tk.StringVar(value="Kata kunci (pisah koma):")
+        ttk.Label(right, textvariable=self.v_pattern_lbl).grid(row=2, column=0, sticky="w", pady=(8, 0))
+        self.v_pattern = tk.StringVar()
+        self.ent_pattern = ttk.Entry(right, textvariable=self.v_pattern)
+        self.ent_pattern.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(right, text="Instruksi AI khusus:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.v_rule_prompt = tk.StringVar()
+        self.ent_rule_prompt = ttk.Entry(right, textvariable=self.v_rule_prompt)
+        self.ent_rule_prompt.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+
+        self.v_reply_lbl = tk.StringVar(value="Balasan:")
+        ttk.Label(right, textvariable=self.v_reply_lbl).grid(row=4, column=0, sticky="nw", pady=(8, 0))
+        self.txt_reply = tk.Text(right, height=5, wrap="word", font=("Segoe UI", 9))
+        self.txt_reply.grid(row=4, column=1, sticky="nsew", padx=(8, 0), pady=(8, 0))
+
+        save_row = ttk.Frame(right)
+        save_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Button(save_row, text="Simpan Aturan (Ctrl+S)", command=self.save_rule).pack(side="left")
+        self.v_rule_dirty = tk.StringVar(value="")
+        self.lbl_rule_dirty = ttk.Label(save_row, textvariable=self.v_rule_dirty, foreground="#9a6700")
+        self.lbl_rule_dirty.pack(side="left", padx=(10, 0))
+
+        sim = ttk.LabelFrame(right, text="Uji Aturan Cepat", padding=8)
+        sim.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        sim.columnconfigure(1, weight=1)
+        ttk.Label(sim, text="Pesan contoh:").grid(row=0, column=0, sticky="w")
+        self.v_sim_input = tk.StringVar(value="halo kak, ongkir berapa?")
+        ttk.Entry(sim, textvariable=self.v_sim_input).grid(row=0, column=1, sticky="ew", padx=(6, 6))
+        ttk.Button(sim, text="Uji", command=self.run_rule_sim).grid(row=0, column=2)
+        self.v_sim_result = tk.StringVar(value="Ketik contoh pesan lalu klik Uji untuk melihat aturan mana yang kena.")
+        ttk.Label(sim, textvariable=self.v_sim_result, foreground="#444444", wraplength=480).grid(
+            row=1, column=0, columnspan=3, sticky="w", pady=(6, 0)
+        )
+
+        self.txt_reply.bind("<KeyRelease>", lambda _e: self._mark_rule_dirty())
+        for var in (self.v_rule_name, self.v_pattern, self.v_rule_prompt):
+            var.trace_add("write", lambda *_: self._mark_rule_dirty())
+
+    def _build_ai_tab(self) -> None:
+        paned = ttk.PanedWindow(self.tab_ai, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+
+        left = ttk.LabelFrame(paned, text="Sumber AI & Urutan Fallback", padding=4)
+        right = ttk.LabelFrame(paned, text="Pre-Prompt, Info Usaha & Parameter", padding=4)
+        paned.add(left, weight=1)
+        paned.add(right, weight=1)
+
+        self.ai_sources_panel = AISourcesPanel(
+            left, self, prompt_panel_getter=lambda: self.ai_prompt_panel
+        )
+        self.ai_sources_panel.pack(fill="both", expand=True)
+
+        self.ai_prompt_panel = AIPromptPanel(
+            right, self, sources_panel_getter=lambda: self.ai_sources_panel
+        )
+        self.ai_prompt_panel.pack(fill="both", expand=True)
+
+    def _build_settings_tab(self) -> None:
+        tab = self.tab_settings
+
+        c_mode = ttk.LabelFrame(tab, text="Mode Balasan", padding=10)
+        c_mode.pack(fill="x")
+        mr = ttk.Frame(c_mode)
+        mr.pack(fill="x")
+        ttk.Checkbutton(
+            mr,
+            text="Balasan Premade (pakai daftar aturan kata kunci/regex)",
+            variable=self.v_premade,
+            command=self._on_settings_change,
+        ).pack(anchor="w")
+        ttk.Checkbutton(
+            mr,
+            text="Balasan AI (LLM) — dipakai untuk aturan bertipe 'ai'",
+            variable=self.v_ai,
+            command=self._on_settings_change,
+        ).pack(anchor="w", pady=(4, 0))
+        ttk.Label(c_mode, textvariable=self.v_mode_hint, foreground="#555555").pack(anchor="w", pady=(6, 0))
+
+        c_time = ttk.LabelFrame(tab, text="Jeda & Delay Pengiriman", padding=10)
+        c_time.pack(fill="x", pady=(10, 0))
+        tr = ttk.Frame(c_time)
+        tr.pack(fill="x")
+        ttk.Label(tr, text="Cooldown per chat (detik):").pack(side="left")
+        ttk.Entry(tr, textvariable=self.v_cooldown, width=8).pack(side="left", padx=(6, 20))
+        ttk.Label(tr, text="Delay acak sebelum balas (min - maks detik):").pack(side="left")
+        ttk.Entry(tr, textvariable=self.v_dmin, width=6).pack(side="left", padx=(6, 4))
+        ttk.Label(tr, text="s/d").pack(side="left")
+        ttk.Entry(tr, textvariable=self.v_dmax, width=6).pack(side="left", padx=(4, 0))
+
+        c_filter = ttk.LabelFrame(tab, text="Cakupan, Filter & Blacklist", padding=10)
+        c_filter.pack(fill="x", pady=(10, 0))
+        c_filter.columnconfigure(1, weight=1)
+        ttk.Checkbutton(
+            c_filter, text="Balas juga di grup", variable=self.v_groups, command=self._mark_settings_dirty
+        ).grid(row=0, column=0, columnspan=2, sticky="w")
+        ttk.Checkbutton(
+            c_filter, text="Abaikan pesan dari bot", variable=self.v_bots, command=self._mark_settings_dirty
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ttk.Checkbutton(
+            c_filter,
+            text="Abaikan pesan servis Telegram (join, leave, pin, dll.)",
+            variable=self.v_service,
+            command=self._mark_settings_dirty,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        ttk.Label(c_filter, text="Blacklist ID user (pisah koma):").grid(row=3, column=0, sticky="w", pady=(10, 0))
+        ttk.Entry(c_filter, textvariable=self.v_blacklist).grid(
+            row=3, column=1, sticky="ew", padx=(8, 0), pady=(10, 0)
+        )
+        ttk.Label(
+            c_filter,
+            text="Contoh: 123456789, 987654321. ID bisa dilihat dari log [MASUK] di sebelah nama pengirim.",
+            foreground="#555555",
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        srow = ttk.Frame(tab)
+        srow.pack(fill="x", pady=(14, 0))
+        ttk.Button(srow, text="Simpan Pengaturan (Ctrl+S)", command=self.save_settings).pack(side="left")
+        self.v_settings_dirty = tk.StringVar(value="")
+        self.lbl_settings_dirty = ttk.Label(srow, textvariable=self.v_settings_dirty, foreground="#9a6700")
+        self.lbl_settings_dirty.pack(side="left", padx=(10, 0))
+
+        for var in (self.v_cooldown, self.v_dmin, self.v_dmax, self.v_blacklist):
+            var.trace_add("write", lambda *_: self._mark_settings_dirty())
+
+    def _on_ctrl_s(self, _event=None) -> None:
+        idx = self.notebook.index(self.notebook.select())
+        if idx == 1:
+            self.save_rule()
+        elif idx == 2:
+            self.ai_prompt_panel.save_prompt()
+        elif idx == 3:
+            self.save_settings()
+
+    def _mark_settings_dirty(self) -> None:
+        if self._loading_settings:
+            return
+        self.v_settings_dirty.set("● Belum disimpan")
+        self.lbl_settings_dirty.configure(foreground="#9a6700")
+
+    def _on_settings_change(self) -> None:
+        self.update_mode_hint()
+        self._mark_settings_dirty()
+
+    def _mark_rule_dirty(self) -> None:
+        if self._loading_rule:
+            return
+        self.v_rule_dirty.set("● Belum disimpan")
+        self.lbl_rule_dirty.configure(foreground="#9a6700")
+
+    def _quick_save_mode(self) -> None:
+        mode = flags_to_mode(bool(self.v_premade.get()), bool(self.v_ai.get()))
+        if mode is None:
+            messagebox.showwarning(
+                "Pilih minimal satu mode",
+                "Minimal satu mode (Premade atau AI) harus tetap aktif.",
+            )
+            # Revert based on current config
+            llm_enabled = bool((self.cfg.get("llm") or {}).get("enabled", False))
+            p, a = mode_to_flags(self.cfg.get("reply_mode", "both"), llm_enabled)
+            self._loading_settings = True
+            self.v_premade.set(p)
+            self.v_ai.set(a)
+            self._loading_settings = False
+            self.update_mode_hint()
+            return
+        self.cfg["reply_mode"] = mode
+        self.cfg.setdefault("llm", {})["enabled"] = bool(self.v_ai.get())
+        save_fields(self.cfg, "reply_mode", "llm")
+        self.update_mode_hint()
+        self.refresh_llm_info()
+        self.flash("Mode balasan diperbarui.")
+
+    def _quick_select_primary_ai(self, _event=None) -> None:
+        chosen = self.v_primary_ai.get()
+        if not chosen:
+            return
+        engines = list((self.cfg.get("llm") or {}).get("engines") or [])
+        target_idx = next(
+            (i for i, e in enumerate(engines) if engine.normalize(e)["label"] == chosen), None
+        )
+        if target_idx is None:
+            return
+        item = engine.normalize(engines.pop(target_idx))
+        item["enabled"] = True
+        engines.insert(0, item)
+        self.cfg.setdefault("llm", {})["engines"] = engines
+        save_fields(self.cfg, "llm")
+        if hasattr(self, "ai_sources_panel"):
+            self.ai_sources_panel.reload_from_cfg()
+        self.refresh_llm_info()
+        self.flash(f"AI utama diatur ke {chosen}.")
+
     def update_mode_hint(self) -> None:
         use_premade = bool(self.v_premade.get())
         use_ai = bool(self.v_ai.get())
         if use_premade and use_ai:
             self.v_mode_hint.set("Aktif: Premade dulu, pesan lain dijawab AI")
-            self.lbl_mode_hint.configure(foreground="#1a7f37")
+            if hasattr(self, "lbl_mode_hint"):
+                self.lbl_mode_hint.configure(foreground="#1a7f37")
         elif use_premade:
             self.v_mode_hint.set("Aktif: Premade saja (aturan kata kunci)")
-            self.lbl_mode_hint.configure(foreground="#0969da")
+            if hasattr(self, "lbl_mode_hint"):
+                self.lbl_mode_hint.configure(foreground="#0969da")
         elif use_ai:
             self.v_mode_hint.set("Aktif: AI (LLM) saja")
-            self.lbl_mode_hint.configure(foreground="#8250df")
+            if hasattr(self, "lbl_mode_hint"):
+                self.lbl_mode_hint.configure(foreground="#8250df")
         else:
             self.v_mode_hint.set("Pilih minimal satu mode!")
-            self.lbl_mode_hint.configure(foreground="#cf222e")
+            if hasattr(self, "lbl_mode_hint"):
+                self.lbl_mode_hint.configure(foreground="#cf222e")
 
     def load_settings(self) -> None:
-        cfg = self.cfg
-        self.v_cooldown.set(str(cfg.get("cooldown_seconds", 0)))
-        delay = cfg.get("delay_seconds", [1, 3]) or [0, 0]
-        low, high = (list(delay) + [0, 0])[:2]
-        self.v_dmin.set(str(low))
-        self.v_dmax.set(str(high))
-        self.v_groups.set(bool(cfg.get("reply_in_groups", False)))
-        self.v_bots.set(bool(cfg.get("ignore_bots", True)))
-        bl = cfg.get("blacklist_user_ids") or []
-        self.v_blacklist.set(", ".join(str(x) for x in bl))
-        llm_enabled = bool((cfg.get("llm") or {}).get("enabled", False))
-        use_premade, use_ai = mode_to_flags(cfg.get("reply_mode", "both"), llm_enabled)
-        self.v_premade.set(use_premade)
-        self.v_ai.set(use_ai)
-        self.update_mode_hint()
-        self.refresh_llm_info()
+        self._loading_settings = True
+        try:
+            cfg = self.cfg
+            self.v_cooldown.set(str(cfg.get("cooldown_seconds", 0)))
+            delay = cfg.get("delay_seconds", [1, 3]) or [0, 0]
+            low, high = (list(delay) + [0, 0])[:2]
+            self.v_dmin.set(str(low))
+            self.v_dmax.set(str(high))
+            self.v_groups.set(bool(cfg.get("reply_in_groups", False)))
+            self.v_bots.set(bool(cfg.get("ignore_bots", True)))
+            self.v_service.set(bool(cfg.get("ignore_service_messages", True)))
+            bl = cfg.get("blacklist_user_ids") or []
+            self.v_blacklist.set(", ".join(str(x) for x in bl))
+            llm_enabled = bool((cfg.get("llm") or {}).get("enabled", False))
+            use_premade, use_ai = mode_to_flags(cfg.get("reply_mode", "both"), llm_enabled)
+            self.v_premade.set(use_premade)
+            self.v_ai.set(use_ai)
+            self.update_mode_hint()
+            self.refresh_llm_info()
+            if hasattr(self, "v_settings_dirty"):
+                self.v_settings_dirty.set("")
+        finally:
+            self._loading_settings = False
 
     def refresh_llm_info(self) -> None:
         llm = self.cfg.get("llm") or {}
+        engines = [engine.normalize(item) for item in llm.get("engines") or []]
+        labels = [item["label"] for item in engines]
+        if hasattr(self, "cmb_primary_ai"):
+            self.cmb_primary_ai.configure(values=labels)
+        active = [item["label"] for item in engines if item.get("enabled", True)]
+
+        mode = str(self.cfg.get("reply_mode") or "both").strip().lower()
+        mode_lbl = {"premade": "Premade", "ai": "AI saja", "both": "Premade + AI"}.get(mode, mode)
+
         if not llm.get("enabled", False):
             self.v_llm_info.set("AI: nonaktif")
+            self.v_primary_ai.set(active[0] if active else (labels[0] if labels else ""))
+            self.v_hdr_summary.set(f"Mode: {mode_lbl}")
             return
-        engines = [engine.normalize(item) for item in llm.get("engines") or []]
-        active = [item["label"] for item in engines if item.get("enabled", True)]
         if active:
+            self.v_primary_ai.set(active[0])
             extra = f" (+{len(active) - 1} cadangan)" if len(active) > 1 else ""
             self.v_llm_info.set(f"Sumber AI utama: {active[0]}{extra}")
+            self.v_hdr_summary.set(f"Mode: {mode_lbl}  |  AI #1: {active[0]}{extra}")
             return
-        key = read_env().get(llm.get("api_key_env") or "LLM_API_KEY", "").strip()
-        model = llm.get("model") or "?"
-        self.v_llm_info.set(
-            f"AI: {llm.get('provider', '?')} / {model}" + ("" if key else " (API key kosong)")
-        )
+        self.v_primary_ai.set(labels[0] if labels else "")
+        self.v_llm_info.set("AI aktif (belum ada sumber aktif)")
+        self.v_hdr_summary.set(f"Mode: {mode_lbl}  |  AI: belum ada sumber aktif")
 
     def open_ai(self, tab: int = 0) -> None:
-        AIDialog(self, initial_tab=tab)
+        self.notebook.select(2)
 
     def open_check(self) -> None:
         CheckDialog(self)
@@ -437,6 +726,7 @@ class App:
         self.cfg["delay_seconds"] = [low, high]
         self.cfg["reply_in_groups"] = bool(self.v_groups.get())
         self.cfg["ignore_bots"] = bool(self.v_bots.get())
+        self.cfg["ignore_service_messages"] = bool(self.v_service.get())
         self.cfg["blacklist_user_ids"] = blacklist
         self.cfg["reply_mode"] = mode
         self.cfg.setdefault("llm", {})["enabled"] = use_ai
@@ -446,28 +736,32 @@ class App:
             "delay_seconds",
             "reply_in_groups",
             "ignore_bots",
+            "ignore_service_messages",
             "blacklist_user_ids",
             "llm",
             "reply_mode",
         )
-        self.update_mode_hint()
-        self.refresh_llm_info()
+        self.load_settings()
+        self.v_settings_dirty.set("✓ Tersimpan")
+        self.lbl_settings_dirty.configure(foreground="#1a7f37")
         self.flash("Pengaturan disimpan.")
 
     def flash(self, text: str) -> None:
-        self.status.set(text)
-        self.root.after(2500, self.refresh_status)
+        if not self._starting and not self._stopping:
+            self.status.set(text)
+            self.root.after(2500, lambda: self.refresh_status(reschedule=False))
 
     def _refresh_rule_labels(self) -> None:
         kind = self.v_type.get() or "keyword"
+        self.v_type_hint.set(RULE_TYPE_HINTS.get(kind, ""))
         if kind == "regex":
             self.v_pattern_lbl.set("Pola Regex (utuh):")
             self.v_reply_lbl.set("Balasan:")
         elif kind == "ai":
-            self.v_pattern_lbl.set("Kata kunci (kosongkan untuk semua):")
+            self.v_pattern_lbl.set("Kata kunci (kosong = semua):")
             self.v_reply_lbl.set("Balasan cadangan:")
         elif kind == "any":
-            self.v_pattern_lbl.set("Kata kunci (diabaikan tipe any):")
+            self.v_pattern_lbl.set("Kata kunci (diabaikan):")
             self.v_reply_lbl.set("Balasan:")
         else:
             self.v_pattern_lbl.set("Kata kunci (pisah koma):")
@@ -494,11 +788,14 @@ class App:
             self.tree.focus(iid)
             self.load_rule(int(iid))
         else:
+            self._loading_rule = True
             self.index = None
             self.v_rule_name.set("")
             self.v_pattern.set("")
             self.v_rule_prompt.set("")
             self.txt_reply.delete("1.0", "end")
+            self.v_rule_dirty.set("")
+            self._loading_rule = False
 
     def on_select(self, _event=None) -> None:
         sel = self.tree.selection()
@@ -509,19 +806,35 @@ class App:
         rules = self.cfg.get("rules", [])
         if not (0 <= index < len(rules)):
             return
-        rule = rules[index]
-        self.index = index
-        self.v_enabled.set(bool(rule.get("enabled", True)))
-        self.v_rule_name.set(str(rule.get("name", "")))
-        self.v_type.set(rule.get("type", "keyword"))
-        pattern = rule.get("pattern", [])
-        if isinstance(pattern, str):
-            pattern = [pattern]
-        self.v_pattern.set(", ".join(str(p) for p in pattern))
-        self.v_rule_prompt.set(str(rule.get("prompt", "")))
-        self.txt_reply.delete("1.0", "end")
-        self.txt_reply.insert("1.0", rule.get("reply", ""))
-        self._refresh_rule_labels()
+        self._loading_rule = True
+        try:
+            rule = rules[index]
+            self.index = index
+            self.v_enabled.set(bool(rule.get("enabled", True)))
+            self.v_rule_name.set(str(rule.get("name", "")))
+            self.v_type.set(rule.get("type", "keyword"))
+            pattern = rule.get("pattern", [])
+            if isinstance(pattern, str):
+                pattern = [pattern]
+            self.v_pattern.set(", ".join(str(p) for p in pattern))
+            self.v_rule_prompt.set(str(rule.get("prompt", "")))
+            self.txt_reply.delete("1.0", "end")
+            self.txt_reply.insert("1.0", rule.get("reply", ""))
+            self._refresh_rule_labels()
+            self.v_rule_dirty.set("")
+        finally:
+            self._loading_rule = False
+
+    def toggle_selected_rule(self) -> None:
+        if self.index is None:
+            return
+        rules = self.cfg.get("rules", [])
+        if not (0 <= self.index < len(rules)):
+            return
+        rules[self.index]["enabled"] = not rules[self.index].get("enabled", True)
+        save_fields(self.cfg, "rules")
+        self.fill_rules(self.index)
+        self.flash("Status aturan diubah.")
 
     def add_rule(self) -> None:
         rules = self.cfg.setdefault("rules", [])
@@ -536,6 +849,21 @@ class App:
         save_fields(self.cfg, "rules")
         self.fill_rules(len(rules) - 1)
         self.flash("Aturan baru ditambahkan.")
+
+    def duplicate_rule(self) -> None:
+        if self.index is None:
+            return
+        rules = self.cfg.get("rules", [])
+        if not (0 <= self.index < len(rules)):
+            return
+        copy_rule = dict(rules[self.index])
+        if isinstance(copy_rule.get("pattern"), list):
+            copy_rule["pattern"] = list(copy_rule["pattern"])
+        copy_rule["name"] = f"{copy_rule.get('name', 'aturan')}-salinan"
+        rules.insert(self.index + 1, copy_rule)
+        save_fields(self.cfg, "rules")
+        self.fill_rules(self.index + 1)
+        self.flash("Aturan diduplikasi.")
 
     def remove_rule(self) -> None:
         if self.index is None:
@@ -601,7 +929,13 @@ class App:
             rule.pop("prompt", None)
         save_fields(self.cfg, "rules")
         self.fill_rules(self.index)
+        self.v_rule_dirty.set("✓ Tersimpan")
+        self.lbl_rule_dirty.configure(foreground="#1a7f37")
         self.flash("Aturan disimpan.")
+
+    def run_rule_sim(self) -> None:
+        text = self.v_sim_input.get()
+        self.v_sim_result.set(simulate_rule(self.cfg, text, in_group=False))
 
     def refresh_status(self, reschedule: bool = True) -> None:
         if not self._starting and not self._stopping:
@@ -667,7 +1001,7 @@ class App:
             detail = f"\n\nLog terakhir:\n{tail}" if tail else ""
             messagebox.showerror(
                 "Gagal menyalakan",
-                f"Bot tidak berjalan. Cek isi kotak Log di bawah.{detail}",
+                f"Bot tidak berjalan. Cek tab Dasbor & Log.{detail}",
             )
             return
         self.root.after(400, lambda: self.check_started(tries + 1))
@@ -726,15 +1060,18 @@ class App:
         self.log.delete("1.0", "end")
         self.log.configure(state="disabled")
 
-    def tail_log(self) -> None:
+    def tail_log(self, force: bool = False) -> None:
         try:
             text = LOG_PATH.read_text(encoding="utf-8", errors="replace")
         except OSError:
             text = ""
-        lines = text.splitlines()[-300:]
+        filter_mode = self.v_log_filter.get()
+        raw_lines = text.splitlines()[-500:]
+        lines = filter_log_lines(raw_lines, filter_mode)[-300:]
         body = "\n".join(lines)
-        if body != self._log_cache:
+        if force or body != self._log_cache or filter_mode != self._log_filter_cache:
             self._log_cache = body
+            self._log_filter_cache = filter_mode
             y_first, _ = self.log.yview()
             self.log.configure(state="normal")
             self.log.delete("1.0", "end")
@@ -752,7 +1089,8 @@ class App:
             else:
                 self.log.yview_moveto(y_first)
 
-        self.root.after(2000, self.tail_log)
+        if not force:
+            self.root.after(2000, self.tail_log)
 
 
 def read_gui_pid() -> int:

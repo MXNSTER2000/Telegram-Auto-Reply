@@ -34,12 +34,16 @@ Aplikasi auto-reply untuk akun Telegram pribadi (userbot) berbasis Python (`kuri
    - Masukkan `API_ID` dan `API_HASH` dari [my.telegram.org](https://my.telegram.org) serta nomor HP (`+62...`).
 
 ## Konfigurasi AI (Opsional)
-1. Buka `Auto Reply.bat` -> klik **Pilih Sumber AI...** untuk mengaktifkan satu sumber (**Pakai Ini Saja**) atau menyusun urutan cadangan.
-2. Klik **Ubah...** pada sumber AI untuk mengisi **API Key** (bisa disimpan ke `.env` melalui `Nama Env`, atau disimpan langsung dengan mengosongkan `Nama Env`).
-3. Buka tab **2. Pre-Prompt, Konteks & Parameter** untuk mengatur gaya balasan, info usaha/FAQ, dan menguji respons AI lewat **Tes Rantai AI**.
+1. Buka `Auto Reply.bat` lalu masuk ke tab **Kelola AI & Pre-Prompt** (atau gunakan dropdown **Sumber AI Utama (#1)** langsung di tab **Dasbor & Log**).
+2. Pada panel kiri (**Sumber AI & Urutan Fallback**), klik **Jadikan Utama (#1)** atau **Pakai Ini Saja** untuk memilih AI aktif. Klik **Ubah...** untuk mengisi **API Key** (bisa disimpan ke `.env` lewat `Nama Env`, atau disimpan langsung dengan mengosongkan `Nama Env`).
+3. Pada panel kanan (**Pre-Prompt, Info Usaha & Parameter**), atur gaya balasan, info usaha/FAQ, lalu uji langsung di kotak **Uji Live Pre-Prompt & Rantai AI** (tekan `Ctrl+S` untuk menyimpan tab aktif).
 
 ## Menjalankan Aplikasi
-- **Mode GUI**: Klik ganda `Auto Reply.bat` lalu tekan **Mulai**.
+- **Mode GUI**: Klik ganda `Auto Reply.bat` lalu tekan **Mulai**. GUI dibagi menjadi 4 tab:
+  1. **Dasbor & Log** — kontrol cepat mode & AI utama, filter log (`Semua`, `Chat`, `AI`, `Error`), dan monitor log.
+  2. **Aturan Balasan** — daftar aturan, editor lengkap, dan **Uji Aturan Cepat**.
+  3. **Kelola AI & Pre-Prompt** — pengelola sumber AI berurutan, editor pre-prompt/konteks, dan uji live inline.
+  4. **Pengaturan Bot** — mode balasan, cooldown/delay, filter grup/bot/servis, dan blacklist ID user.
 - **Mode Terminal**: Jalankan `start.bat`.
 
 ## Menjalankan Pengujian

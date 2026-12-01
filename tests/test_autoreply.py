@@ -195,7 +195,7 @@ class GuiHelpersAndSmokeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gui.parse_blacklist("123, bukan_angka")
 
-    def test_log_classification(self) -> None:
+    def test_log_classification_and_filter(self) -> None:
         self.assertEqual(gui.classify_log_line("[MASUK] halo"), "log_in")
         self.assertEqual(gui.classify_log_line("[ATURAN] kw"), "log_rule")
         self.assertEqual(gui.classify_log_line("[AI OK] ok"), "log_ai")
@@ -203,17 +203,45 @@ class GuiHelpersAndSmokeTests(unittest.TestCase):
         self.assertEqual(gui.classify_log_line("[AI FALLBACK] warn"), "log_warn")
         self.assertEqual(gui.classify_log_line("[GAGAL] err"), "log_err")
 
+        sample = [
+            "10:00:00  INFO  [MASUK] Tes (1) <- halo",
+            "10:00:01  INFO  [AI TRY] Groq",
+            "10:00:02  INFO  [KELUAR] Tes (1) [AI] -> hai",
+            "10:00:03  ERROR [GAGAL] Tes (1) -> timeout",
+        ]
+        self.assertEqual(len(gui.filter_log_lines(sample, "Semua")), 4)
+        self.assertEqual(len(gui.filter_log_lines(sample, "Chat (Masuk/Keluar)")), 2)
+        self.assertEqual(len(gui.filter_log_lines(sample, "AI")), 2)
+        self.assertEqual(len(gui.filter_log_lines(sample, "Error/Peringatan")), 1)
+
+    def test_simulate_rule(self) -> None:
+        cfg = {
+            "reply_mode": "both",
+            "rules": [
+                {"name": "sapaan", "enabled": True, "type": "keyword", "pattern": ["halo"], "reply": "Hai!"},
+                {"name": "ai-chat", "enabled": True, "type": "ai", "pattern": [], "reply": "Cadangan"},
+            ],
+            "llm": {"enabled": True},
+        }
+        self.assertIn("Cocok 'sapaan'", gui.simulate_rule(cfg, "halo kak"))
+        self.assertIn("akan dijawab AI", gui.simulate_rule(cfg, "tanya produk"))
+
     def test_tkinter_dialogs_construct_cleanly(self) -> None:
         root = tk.Tk()
         root.withdraw()
         try:
             app = gui.App(root)
+            self.assertEqual(app.notebook.index("end"), 4)
             mode = app.cfg.get("reply_mode", "both")
             self.assertEqual(app.v_premade.get(), mode in ("premade", "both"))
             self.assertEqual(app.v_ai.get(), mode in ("ai", "both"))
 
+            app.v_sim_input.set("halo")
+            app.run_rule_sim()
+            self.assertTrue(app.v_sim_result.get())
+
             ai_dlg = dialogs.AIDialog(app, initial_tab=0)
-            edit_dlg = dialogs.EngineEditDialog(ai_dlg, 0)
+            edit_dlg = dialogs.EngineEditDialog(ai_dlg.sources_panel, 0)
             edit_dlg.destroy()
             ai_dlg.destroy()
 

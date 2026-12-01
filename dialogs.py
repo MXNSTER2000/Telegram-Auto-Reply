@@ -127,151 +127,70 @@ def get_account_status(cfg: dict | None = None) -> dict:
     }
 
 
-class AIDialog(tk.Toplevel):
-    """Unified dialog for AI source selector/priority and pre-prompt configuration."""
+class AISourcesPanel(ttk.Frame):
+    """Embeddable AI source selector and fallback-chain manager."""
 
-    def __init__(self, app, initial_tab: int = 0) -> None:
-        super().__init__(app.root)
+    def __init__(self, parent, app, prompt_panel_getter=None) -> None:
+        super().__init__(parent, padding=8)
         self.app = app
-        self.cfg = app.cfg
-        self.llm = self.cfg.setdefault("llm", {})
-        self.engines = [engine.normalize(item) for item in self.llm.get("engines") or []]
+        self.prompt_panel_getter = prompt_panel_getter
+        self.engines: list[dict] = []
+        self._build()
+        self.reload_from_cfg()
 
-        self.title("Pengaturan AI & Pre-Prompt")
-        self.geometry("820x640")
-        self.minsize(740, 560)
-        self.transient(app.root)
-        self.grab_set()
-
-        outer = ttk.Frame(self, padding=10)
-        outer.pack(fill="both", expand=True)
-
-        self.notebook = ttk.Notebook(outer)
-        self.notebook.pack(fill="both", expand=True)
-
-        self.tab_sources = ttk.Frame(self.notebook, padding=10)
-        self.tab_prompt = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(self.tab_sources, text="1. Sumber AI (Selector & Prioritas)")
-        self.notebook.add(self.tab_prompt, text="2. Pre-Prompt, Konteks & Parameter")
-
-        self._build_sources_tab()
-        self._build_prompt_tab()
-
-        if initial_tab in (0, 1):
-            self.notebook.select(initial_tab)
-
-        self.refresh_engines()
-
-    def _build_sources_tab(self) -> None:
-        tab = self.tab_sources
+    def _build(self) -> None:
         ttk.Label(
-            tab,
-            text="Sumber dicoba berurutan dari atas (#1). Klik 'Pakai Ini Saja' untuk memilih satu AI, atau aktifkan beberapa sebagai cadangan.",
+            self,
+            text="Urutan AI (#1 dicoba lebih dulu). Sumber yang nonaktif dilewati.",
             foreground="#555555",
-            wraplength=760,
+            wraplength=500,
         ).pack(anchor="w")
 
+        tree_wrap = ttk.Frame(self)
+        tree_wrap.pack(fill="both", expand=True, pady=(6, 0))
         cols = ("order", "name", "type", "model", "status")
-        self.tree = ttk.Treeview(tab, columns=cols, show="headings", height=11)
+        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=10)
         self.tree.heading("order", text="#")
         self.tree.heading("name", text="Sumber AI")
         self.tree.heading("type", text="Tipe")
         self.tree.heading("model", text="Model / Perintah")
         self.tree.heading("status", text="Status")
-        self.tree.column("order", width=40, anchor="center")
-        self.tree.column("name", width=230, anchor="w")
-        self.tree.column("type", width=60, anchor="center")
-        self.tree.column("model", width=220, anchor="w")
-        self.tree.column("status", width=220, anchor="w")
-        self.tree.pack(fill="both", expand=True, pady=(8, 0))
+        self.tree.column("order", width=34, anchor="center", stretch=False)
+        self.tree.column("name", width=180, anchor="w")
+        self.tree.column("type", width=52, anchor="center", stretch=False)
+        self.tree.column("model", width=155, anchor="w")
+        self.tree.column("status", width=150, anchor="w")
+        sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", lambda _e: self.edit_engine())
 
-        row1 = ttk.Frame(tab)
-        row1.pack(fill="x", pady=(10, 0))
-        ttk.Button(row1, text="Pakai Ini Saja", command=self.use_only_selected).pack(side="left")
-        ttk.Button(row1, text="Aktif / Nonaktif", command=self.toggle_engine).pack(side="left", padx=6)
-        ttk.Button(row1, text="Naik", command=lambda: self.move_engine(-1)).pack(side="left", padx=(14, 0))
-        ttk.Button(row1, text="Turun", command=lambda: self.move_engine(1)).pack(side="left", padx=6)
-        ttk.Button(row1, text="Tes Sumber Ini", command=self.test_selected_engine).pack(side="right")
+        row1 = ttk.Frame(self)
+        row1.pack(fill="x", pady=(8, 0))
+        ttk.Button(row1, text="Jadikan Utama (#1)", command=self.promote_selected).pack(side="left")
+        ttk.Button(row1, text="Pakai Ini Saja", command=self.use_only_selected).pack(side="left", padx=5)
+        ttk.Button(row1, text="Aktif / Nonaktif", command=self.toggle_engine).pack(side="left")
+        ttk.Button(row1, text="Naik", command=lambda: self.move_engine(-1)).pack(side="left", padx=(10, 0))
+        ttk.Button(row1, text="Turun", command=lambda: self.move_engine(1)).pack(side="left", padx=4)
 
-        row2 = ttk.Frame(tab)
-        row2.pack(fill="x", pady=(8, 0))
-        ttk.Button(row2, text="Tambah...", command=self.add_engine).pack(side="left")
-        ttk.Button(row2, text="Ubah...", command=self.edit_engine).pack(side="left", padx=6)
+        row2 = ttk.Frame(self)
+        row2.pack(fill="x", pady=(6, 0))
+        ttk.Button(row2, text="+ Tambah...", command=self.add_engine).pack(side="left")
+        ttk.Button(row2, text="Ubah...", command=self.edit_engine).pack(side="left", padx=5)
         ttk.Button(row2, text="Hapus", command=self.remove_engine).pack(side="left")
-        ttk.Button(row2, text="Tutup", command=self.destroy).pack(side="right")
-        ttk.Button(row2, text="Segarkan Status", command=self.refresh_engines).pack(side="right", padx=6)
+        ttk.Button(row2, text="Tes Sumber Ini", command=self.test_selected_engine).pack(side="right")
+        ttk.Button(row2, text="Segarkan", command=self.refresh_engines).pack(side="right", padx=5)
 
         self.v_source_status = tk.StringVar(value="")
-        ttk.Label(tab, textvariable=self.v_source_status, foreground="#444444", wraplength=760).pack(
+        ttk.Label(self, textvariable=self.v_source_status, foreground="#444444", wraplength=520).pack(
             anchor="w", pady=(8, 0)
         )
 
-    def _build_prompt_tab(self) -> None:
-        tab = self.tab_prompt
-        tab.columnconfigure(1, weight=1)
-        tab.rowconfigure(1, weight=1)
-        tab.rowconfigure(2, weight=1)
-
-        tpl_row = ttk.Frame(tab)
-        tpl_row.grid(row=0, column=0, columnspan=2, sticky="ew")
-        ttk.Label(tpl_row, text="Template Pre-Prompt:").pack(side="left")
-        self.v_template = tk.StringVar(value=list(PROMPT_TEMPLATES)[0])
-        ttk.Combobox(
-            tpl_row, textvariable=self.v_template, values=list(PROMPT_TEMPLATES), state="readonly", width=32
-        ).pack(side="left", padx=(8, 6))
-        ttk.Button(tpl_row, text="Terapkan Template", command=self.apply_template).pack(side="left")
-        ttk.Button(tpl_row, text="Reset Default", command=self.reset_prompt).pack(side="right")
-
-        ttk.Label(tab, text="Pre-Prompt\n(Instruksi Sistem):").grid(row=1, column=0, sticky="nw", pady=(10, 0))
-        self.txt_prompt = tk.Text(tab, height=6, wrap="word", font=("Segoe UI", 9))
-        self.txt_prompt.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(10, 0))
-        self.txt_prompt.insert("1.0", str(self.llm.get("system_prompt") or DEFAULT_PROMPT))
-
-        ttk.Label(tab, text="Konteks / Info Usaha\n(Harga, Jam, FAQ):").grid(
-            row=2, column=0, sticky="nw", pady=(10, 0)
-        )
-        self.txt_knowledge = tk.Text(tab, height=5, wrap="word", font=("Segoe UI", 9))
-        self.txt_knowledge.grid(row=2, column=1, sticky="nsew", padx=(8, 0), pady=(10, 0))
-        self.txt_knowledge.insert("1.0", str(self.llm.get("knowledge") or ""))
-
-        ttk.Label(tab, text="Balasan Cadangan:").grid(row=3, column=0, sticky="w", pady=(10, 0))
-        self.v_fallback = tk.StringVar(
-            value=str(
-                self.llm.get("fallback")
-                or "Terima kasih sudah menghubungi. Pesan Anda akan saya balas manual secepatnya."
-            )
-        )
-        ttk.Entry(tab, textvariable=self.v_fallback).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(10, 0))
-
-        params = ttk.Frame(tab)
-        params.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        self.v_temp = tk.StringVar(value=str(self.llm.get("temperature", 0.7)))
-        self.v_tokens = tk.StringVar(value=str(self.llm.get("max_tokens", 700)))
-        self.v_history = tk.StringVar(value=str(self.llm.get("history_messages", 6)))
-        ttk.Label(params, text="Temperature:").pack(side="left")
-        ttk.Entry(params, textvariable=self.v_temp, width=6).pack(side="left", padx=(4, 16))
-        ttk.Label(params, text="Max Tokens:").pack(side="left")
-        ttk.Entry(params, textvariable=self.v_tokens, width=7).pack(side="left", padx=(4, 16))
-        ttk.Label(params, text="Riwayat Chat (pasang):").pack(side="left")
-        ttk.Entry(params, textvariable=self.v_history, width=6).pack(side="left", padx=(4, 0))
-
-        test_box = ttk.LabelFrame(tab, text="Uji Langsung Pre-Prompt & Rantai AI", padding=8)
-        test_box.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        test_box.columnconfigure(1, weight=1)
-        ttk.Label(test_box, text="Contoh pesan masuk:").grid(row=0, column=0, sticky="w")
-        self.v_test_input = tk.StringVar(value="Halo kak, masih buka? Bisa tanya harga?")
-        ttk.Entry(test_box, textvariable=self.v_test_input).grid(row=0, column=1, sticky="ew", padx=(8, 8))
-        ttk.Button(test_box, text="Tes Rantai AI", command=self.test_chain).grid(row=0, column=2)
-        self.v_prompt_status = tk.StringVar(value="")
-        ttk.Label(test_box, textvariable=self.v_prompt_status, foreground="#444444", wraplength=740).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(6, 0)
-        )
-
-        btns = ttk.Frame(tab)
-        btns.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-        ttk.Button(btns, text="Simpan Pre-Prompt & Parameter", command=self.save_prompt).pack(side="left")
-        ttk.Button(btns, text="Tutup", command=self.destroy).pack(side="right")
+    def reload_from_cfg(self) -> None:
+        llm = self.app.cfg.get("llm") or {}
+        self.engines = [engine.normalize(item) for item in llm.get("engines") or []]
+        self.refresh_engines()
 
     def selected_index(self) -> int | None:
         selection = self.tree.selection()
@@ -287,14 +206,17 @@ class AIDialog(tk.Toplevel):
         self.tree.delete(*self.tree.get_children())
         for i, item in enumerate(self.engines):
             model_or_cmd = item.get("model") or item.get("command") or "-"
+            prefix = "✓ " if item.get("enabled", True) else "○ "
             self.tree.insert(
                 "",
                 "end",
                 iid=str(i),
-                values=(i + 1, item["label"], item["type"], model_or_cmd, "memeriksa..."),
+                values=(i + 1, prefix + item["label"], item["type"], model_or_cmd, "memeriksa..."),
             )
         if sel is not None and self.tree.exists(str(sel)):
             self.tree.selection_set(str(sel))
+        elif self.engines and self.tree.exists("0"):
+            self.tree.selection_set("0")
         threading.Thread(target=self._probe_engines, daemon=True).start()
 
     def _probe_engines(self) -> None:
@@ -302,7 +224,10 @@ class AIDialog(tk.Toplevel):
         for item in list(self.engines):
             state, note = engine.status(item)
             rows.append(state + (f" — {note}" if note else ""))
-        self.after(0, lambda: self._apply_probe(rows))
+        try:
+            self.after(0, lambda: self._apply_probe(rows))
+        except tk.TclError:
+            pass
 
     def _apply_probe(self, rows: list[str]) -> None:
         if not self.winfo_exists():
@@ -312,9 +237,9 @@ class AIDialog(tk.Toplevel):
                 self.tree.set(str(i), "status", text)
 
     def persist_engines(self) -> None:
-        self.llm["engines"] = [engine.normalize(item) for item in self.engines]
+        llm = self.app.cfg.setdefault("llm", {})
+        llm["engines"] = [engine.normalize(item) for item in self.engines]
         save_fields(self.app.cfg, "llm")
-        self.llm = self.app.cfg.setdefault("llm", {})
         self.app.load_settings()
 
     def add_engine(self) -> None:
@@ -348,6 +273,19 @@ class AIDialog(tk.Toplevel):
         self.refresh_engines()
         self.tree.selection_set(str(target))
 
+    def promote_selected(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            messagebox.showinfo("Pilih sumber", "Pilih salah satu sumber AI di tabel dulu.", parent=self)
+            return
+        item = self.engines.pop(index)
+        item["enabled"] = True
+        self.engines.insert(0, item)
+        self.persist_engines()
+        self.refresh_engines()
+        self.tree.selection_set("0")
+        self.v_source_status.set(f"'{item['label']}' dijadikan sumber utama (#1) dan diaktifkan.")
+
     def toggle_engine(self) -> None:
         index = self.selected_index()
         if index is None:
@@ -359,7 +297,7 @@ class AIDialog(tk.Toplevel):
     def use_only_selected(self) -> None:
         index = self.selected_index()
         if index is None:
-            messagebox.showinfo("Pilih sumber", "Pilih salah satu sumber AI di tabel terlebih dahulu.", parent=self)
+            messagebox.showinfo("Pilih sumber", "Pilih salah satu sumber AI di tabel dulu.", parent=self)
             return
         for i, item in enumerate(self.engines):
             item["enabled"] = i == index
@@ -367,22 +305,24 @@ class AIDialog(tk.Toplevel):
         self.refresh_engines()
         self.v_source_status.set(f"Hanya '{self.engines[index]['label']}' yang diaktifkan.")
 
-    def _build_test_messages(self, sample_text: str) -> list[dict]:
-        prompt = self.txt_prompt.get("1.0", "end").strip() or DEFAULT_PROMPT
-        knowledge = self.txt_knowledge.get("1.0", "end").strip()
-        system = prompt + (("\n\nInformasi yang boleh kamu pakai:\n" + knowledge) if knowledge else "")
-        return [
-            {"role": "system", "content": system},
-            {"role": "user", "content": sample_text.strip() or "Halo, tes balasan."},
-        ]
-
     def test_selected_engine(self) -> None:
         index = self.selected_index()
         if index is None:
             messagebox.showinfo("Pilih sumber", "Pilih salah satu sumber AI di tabel dulu.", parent=self)
             return
         eng = engine.normalize(self.engines[index])
-        messages = self._build_test_messages(self.v_test_input.get())
+        prompt_panel = self.prompt_panel_getter() if self.prompt_panel_getter else None
+        if prompt_panel is not None:
+            messages = prompt_panel.build_test_messages()
+        else:
+            llm = self.app.cfg.get("llm") or {}
+            prompt = str(llm.get("system_prompt") or DEFAULT_PROMPT).strip()
+            knowledge = str(llm.get("knowledge") or "").strip()
+            system = prompt + (("\n\nInformasi yang boleh kamu pakai:\n" + knowledge) if knowledge else "")
+            messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": "Halo kak, masih buka? Bisa tanya harga?"},
+            ]
         self.v_source_status.set(f"Menguji '{eng['label']}'...")
 
         def work() -> None:
@@ -400,12 +340,140 @@ class AIDialog(tk.Toplevel):
     def _done_source_test(self, label: str, answer: str | None, elapsed: float, error: str | None) -> None:
         if not self.winfo_exists():
             return
+        prompt_panel = self.prompt_panel_getter() if self.prompt_panel_getter else None
         if error:
             self.v_source_status.set(f"Gagal ({elapsed:.1f} dtk): {error[:160]}")
-            messagebox.showerror("Tes sumber gagal", f"{label}:\n\n{error[:1500]}", parent=self)
+            if prompt_panel is not None:
+                prompt_panel.show_test_result(f"[GAGAL - {label} ({elapsed:.1f} dtk)]\n{error}")
+            else:
+                messagebox.showerror("Tes sumber gagal", f"{label}:\n\n{error[:1500]}", parent=self)
         else:
             self.v_source_status.set(f"Berhasil dari {label} ({elapsed:.1f} dtk).")
-            messagebox.showinfo("Tes berhasil", f"Sumber: {label} ({elapsed:.1f} dtk)\n\n{answer[:1500]}", parent=self)
+            if prompt_panel is not None:
+                prompt_panel.show_test_result(f"[OK - {label} ({elapsed:.1f} dtk)]\n{answer}")
+            else:
+                messagebox.showinfo(
+                    "Tes berhasil", f"Sumber: {label} ({elapsed:.1f} dtk)\n\n{answer[:1500]}", parent=self
+                )
+
+
+class AIPromptPanel(ttk.Frame):
+    """Embeddable pre-prompt, knowledge, parameters, and inline live AI test panel."""
+
+    def __init__(self, parent, app, sources_panel_getter=None) -> None:
+        super().__init__(parent, padding=8)
+        self.app = app
+        self.sources_panel_getter = sources_panel_getter
+        self._dirty = False
+        self._loading = False
+        self._build()
+        self.reload_from_cfg()
+
+    def _build(self) -> None:
+        self.columnconfigure(1, weight=1)
+        self.rowconfigure(1, weight=1)
+        self.rowconfigure(2, weight=1)
+
+        tpl_row = ttk.Frame(self)
+        tpl_row.grid(row=0, column=0, columnspan=2, sticky="ew")
+        ttk.Label(tpl_row, text="Template:").pack(side="left")
+        self.v_template = tk.StringVar(value=list(PROMPT_TEMPLATES)[0])
+        ttk.Combobox(
+            tpl_row, textvariable=self.v_template, values=list(PROMPT_TEMPLATES), state="readonly", width=28
+        ).pack(side="left", padx=(6, 6))
+        ttk.Button(tpl_row, text="Terapkan", command=self.apply_template).pack(side="left")
+        ttk.Button(tpl_row, text="Reset Default", command=self.reset_prompt).pack(side="right")
+
+        ttk.Label(self, text="Pre-Prompt\n(Instruksi Sistem):").grid(row=1, column=0, sticky="nw", pady=(8, 0))
+        self.txt_prompt = tk.Text(self, height=5, wrap="word", font=("Segoe UI", 9))
+        self.txt_prompt.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(self, text="Info Usaha / FAQ\n(Konteks AI):").grid(row=2, column=0, sticky="nw", pady=(8, 0))
+        self.txt_knowledge = tk.Text(self, height=4, wrap="word", font=("Segoe UI", 9))
+        self.txt_knowledge.grid(row=2, column=1, sticky="nsew", padx=(8, 0), pady=(8, 0))
+
+        ttk.Label(self, text="Balasan Cadangan:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        self.v_fallback = tk.StringVar()
+        ttk.Entry(self, textvariable=self.v_fallback).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+
+        params = ttk.Frame(self)
+        params.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.v_temp = tk.StringVar()
+        self.v_tokens = tk.StringVar()
+        self.v_history = tk.StringVar()
+        ttk.Label(params, text="Temperature:").pack(side="left")
+        ttk.Entry(params, textvariable=self.v_temp, width=5).pack(side="left", padx=(4, 12))
+        ttk.Label(params, text="Max Tokens:").pack(side="left")
+        ttk.Entry(params, textvariable=self.v_tokens, width=6).pack(side="left", padx=(4, 12))
+        ttk.Label(params, text="Riwayat (pasang):").pack(side="left")
+        ttk.Entry(params, textvariable=self.v_history, width=5).pack(side="left", padx=(4, 0))
+
+        save_row = ttk.Frame(self)
+        save_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        ttk.Button(save_row, text="Simpan Pre-Prompt & Parameter", command=self.save_prompt).pack(side="left")
+        self.v_dirty = tk.StringVar(value="")
+        self.lbl_dirty = ttk.Label(save_row, textvariable=self.v_dirty, foreground="#9a6700")
+        self.lbl_dirty.pack(side="left", padx=(10, 0))
+
+        test_box = ttk.LabelFrame(self, text="Uji Live Pre-Prompt & Rantai AI", padding=8)
+        test_box.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        test_box.columnconfigure(1, weight=1)
+        ttk.Label(test_box, text="Pesan uji:").grid(row=0, column=0, sticky="w")
+        self.v_test_input = tk.StringVar(value="Halo kak, masih buka? Bisa tanya harga?")
+        ttk.Entry(test_box, textvariable=self.v_test_input).grid(row=0, column=1, sticky="ew", padx=(6, 6))
+        ttk.Button(test_box, text="Tes AI Sekarang", command=self.test_chain).grid(row=0, column=2)
+
+        self.txt_test_output = tk.Text(test_box, height=4, wrap="word", font=("Segoe UI", 9), state="disabled")
+        self.txt_test_output.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+
+        self.txt_prompt.bind("<KeyRelease>", lambda _e: self._mark_dirty())
+        self.txt_knowledge.bind("<KeyRelease>", lambda _e: self._mark_dirty())
+        for var in (self.v_fallback, self.v_temp, self.v_tokens, self.v_history):
+            var.trace_add("write", lambda *_: self._mark_dirty())
+
+    def _mark_dirty(self) -> None:
+        if self._loading:
+            return
+        self._dirty = True
+        self.v_dirty.set("● Belum disimpan")
+        self.lbl_dirty.configure(foreground="#9a6700")
+
+    def reload_from_cfg(self) -> None:
+        self._loading = True
+        try:
+            llm = self.app.cfg.get("llm") or {}
+            self.txt_prompt.delete("1.0", "end")
+            self.txt_prompt.insert("1.0", str(llm.get("system_prompt") or DEFAULT_PROMPT))
+            self.txt_knowledge.delete("1.0", "end")
+            self.txt_knowledge.insert("1.0", str(llm.get("knowledge") or ""))
+            self.v_fallback.set(
+                str(llm.get("fallback") or "Terima kasih sudah menghubungi. Pesan Anda akan saya balas manual secepatnya.")
+            )
+            self.v_temp.set(str(llm.get("temperature", 0.7)))
+            self.v_tokens.set(str(llm.get("max_tokens", 700)))
+            self.v_history.set(str(llm.get("history_messages", 6)))
+            self._dirty = False
+            self.v_dirty.set("")
+        finally:
+            self._loading = False
+
+    def build_test_messages(self) -> list[dict]:
+        prompt = self.txt_prompt.get("1.0", "end").strip() or DEFAULT_PROMPT
+        knowledge = self.txt_knowledge.get("1.0", "end").strip()
+        system = prompt + (("\n\nInformasi yang boleh kamu pakai:\n" + knowledge) if knowledge else "")
+        sample = self.v_test_input.get().strip() or "Halo kak, masih buka?"
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": sample},
+        ]
+
+    def show_test_result(self, text: str) -> None:
+        if not self.winfo_exists():
+            return
+        self.txt_test_output.configure(state="normal")
+        self.txt_test_output.delete("1.0", "end")
+        self.txt_test_output.insert("1.0", text)
+        self.txt_test_output.configure(state="disabled")
 
     def apply_template(self) -> None:
         tpl = PROMPT_TEMPLATES.get(self.v_template.get())
@@ -413,12 +481,12 @@ class AIDialog(tk.Toplevel):
             return
         self.txt_prompt.delete("1.0", "end")
         self.txt_prompt.insert("1.0", tpl)
-        self.v_prompt_status.set("Template diterapkan (jangan lupa klik Simpan).")
+        self._mark_dirty()
 
     def reset_prompt(self) -> None:
         self.txt_prompt.delete("1.0", "end")
         self.txt_prompt.insert("1.0", DEFAULT_PROMPT)
-        self.v_prompt_status.set("Pre-prompt dikembalikan ke default (jangan lupa klik Simpan).")
+        self._mark_dirty()
 
     def _read_prompt_fields(self) -> dict | None:
         try:
@@ -448,21 +516,25 @@ class AIDialog(tk.Toplevel):
         fields = self._read_prompt_fields()
         if fields is None:
             return False
-        self.llm.update(fields)
+        llm = self.app.cfg.setdefault("llm", {})
+        llm.update(fields)
         save_fields(self.app.cfg, "llm")
-        self.llm = self.app.cfg.setdefault("llm", {})
+        self._dirty = False
+        self.v_dirty.set("✓ Tersimpan")
+        self.lbl_dirty.configure(foreground="#1a7f37")
         self.app.load_settings()
         self.app.flash("Pre-prompt & parameter AI disimpan.")
-        self.v_prompt_status.set("Tersimpan. Bot langsung memakai pre-prompt baru tanpa restart.")
         return True
 
     def test_chain(self) -> None:
         if not self.save_prompt():
             return
-        messages = self._build_test_messages(self.v_test_input.get())
-        llm_copy = dict(self.llm)
-        llm_copy["engines"] = [engine.normalize(item) for item in self.engines]
-        self.v_prompt_status.set("Menguji rantai sumber AI aktif...")
+        messages = self.build_test_messages()
+        llm_copy = dict(self.app.cfg.get("llm") or {})
+        sources_panel = self.sources_panel_getter() if self.sources_panel_getter else None
+        if sources_panel is not None:
+            llm_copy["engines"] = [engine.normalize(item) for item in sources_panel.engines]
+        self.show_test_result("Menguji rantai sumber AI aktif...")
 
         def work() -> None:
             started = time.monotonic()
@@ -485,21 +557,56 @@ class AIDialog(tk.Toplevel):
         if not self.winfo_exists():
             return
         if error:
-            self.v_prompt_status.set(f"Gagal ({elapsed:.1f} dtk): {error[:160]}")
-            messagebox.showerror("Tes rantai AI gagal", error[:1500], parent=self)
+            self.show_test_result(f"[GAGAL ({elapsed:.1f} dtk)]\n{error}")
         else:
-            self.v_prompt_status.set(f"Berhasil dijawab oleh {source} ({elapsed:.1f} dtk).")
-            messagebox.showinfo(
-                "Tes rantai AI berhasil",
-                f"Sumber yang menjawab: {source} ({elapsed:.1f} dtk)\n\nOutput AI:\n{answer[:1500]}",
-                parent=self,
-            )
+            self.show_test_result(f"[Dijawab oleh {source} ({elapsed:.1f} dtk)]\n{answer}")
+
+
+class AIDialog(tk.Toplevel):
+    """Standalone modal wrapper around AISourcesPanel and AIPromptPanel."""
+
+    def __init__(self, app, initial_tab: int = 0) -> None:
+        super().__init__(app.root)
+        self.app = app
+        self.title("Pengaturan AI & Pre-Prompt")
+        self.geometry("840x650")
+        self.minsize(740, 560)
+        self.transient(app.root)
+        self.grab_set()
+
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill="both", expand=True)
+
+        self.notebook = ttk.Notebook(outer)
+        self.notebook.pack(fill="both", expand=True)
+
+        self.sources_panel = AISourcesPanel(
+            self.notebook, app, prompt_panel_getter=lambda: self.prompt_panel
+        )
+        self.prompt_panel = AIPromptPanel(
+            self.notebook, app, sources_panel_getter=lambda: self.sources_panel
+        )
+        self.notebook.add(self.sources_panel, text="1. Sumber AI (Selector & Prioritas)")
+        self.notebook.add(self.prompt_panel, text="2. Pre-Prompt, Konteks & Parameter")
+
+        if initial_tab in (0, 1):
+            self.notebook.select(initial_tab)
+
+    @property
+    def engines(self) -> list[dict]:
+        return self.sources_panel.engines
+
+    def persist_engines(self) -> None:
+        self.sources_panel.persist_engines()
+
+    def refresh_engines(self) -> None:
+        self.sources_panel.refresh_engines()
 
 
 class EngineEditDialog(tk.Toplevel):
     """Dialog to add or edit a single AI engine entry."""
 
-    def __init__(self, parent: "AIDialog", index: int | None = None) -> None:
+    def __init__(self, parent, index: int | None = None) -> None:
         super().__init__(parent)
         self.parent = parent
         self.index = index
@@ -511,7 +618,7 @@ class EngineEditDialog(tk.Toplevel):
         self._args = list(data.get("args") or [])
         self.title("Ubah sumber AI" if index is not None else "Tambah sumber AI")
         self.geometry("600x490")
-        self.transient(parent)
+        self.transient(parent.winfo_toplevel())
         self.grab_set()
 
         self.labels = {engine.PRESETS[key]["label"]: key for key in engine.PRESETS}
@@ -720,7 +827,7 @@ class CheckDialog(tk.Toplevel):
         self.text.configure(state="disabled")
 
     def work(self) -> None:
-        lines = ["Sumber AI (urutan diatur di tombol 'Pilih Sumber AI...'):", "=" * 56]
+        lines = ["Sumber AI (urutan diatur di tab 'Kelola AI & Pre-Prompt'):", "=" * 56]
         for row in engine.inventory():
             lines.append(f"{row['state']:<14} {row['label']}  [{row['type']}]")
             if row["note"]:
