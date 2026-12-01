@@ -10,6 +10,7 @@ import customtkinter as ctk
 
 import autoreply
 import engine
+import memory
 from dialogs import (
     AIDialog,
     AIPromptPanel,
@@ -19,6 +20,7 @@ from dialogs import (
     DEFAULT_PROMPT,
     EngineEditDialog,
     PROMPT_TEMPLATES,
+    SkillsPanel,
     get_account_status,
     read_config,
     read_env,
@@ -48,9 +50,11 @@ RULE_TYPE_HINTS = {
 }
 
 LOG_FILTERS = ["Semua", "Chat (Masuk/Keluar)", "AI", "Error/Peringatan"]
+HISTORY_FILTERS = ["Semua", "Perlu Dicek", "Dijawab AI", "Premade"]
 THEMES = ["System", "Dark", "Light"]
 NAV_PAGES = [
     ("dash", "Dasbor & Log"),
+    ("history", "Riwayat Chat"),
     ("rules", "Aturan Balasan"),
     ("ai", "Kelola AI & Pre-Prompt"),
     ("settings", "Pengaturan Bot"),
@@ -328,6 +332,7 @@ class App:
 
         self.pages = {
             "dash": ctk.CTkFrame(self.page_host, fg_color="transparent"),
+            "history": ctk.CTkFrame(self.page_host, fg_color="transparent"),
             "rules": ctk.CTkFrame(self.page_host, fg_color="transparent"),
             "ai": ctk.CTkFrame(self.page_host, fg_color="transparent"),
             "settings": ctk.CTkFrame(self.page_host, fg_color="transparent"),
@@ -336,6 +341,7 @@ class App:
             frame.grid(row=0, column=0, sticky="nsew")
 
         self._build_dash_page(self.pages["dash"])
+        self._build_history_page(self.pages["history"])
         self._build_rules_page(self.pages["rules"])
         self._build_ai_page(self.pages["ai"])
         self._build_settings_page(self.pages["settings"])
@@ -357,6 +363,8 @@ class App:
                     text_color=("gray15", "gray90"),
                     hover_color=("gray82", "gray26"),
                 )
+        if key == "history":
+            self.refresh_history()
 
     def _on_theme_change(self, theme: str) -> None:
         ctk.set_appearance_mode(theme)
@@ -373,6 +381,11 @@ class App:
         self.log.tag_config("log_out", foreground="#3fb950" if dark else "#1a7f37")
         self.log.tag_config("log_warn", foreground="#d29922" if dark else "#9a6700")
         self.log.tag_config("log_err", foreground="#f85149" if dark else "#cf222e")
+        if hasattr(self, "txt_hist_chat"):
+            self.txt_hist_chat.tag_config("msg_user", foreground="#58a6ff" if dark else "#0969da")
+            self.txt_hist_chat.tag_config("msg_bot", foreground="#3fb950" if dark else "#1a7f37")
+            self.txt_hist_chat.tag_config("msg_warn", foreground="#d29922" if dark else "#9a6700")
+            self.txt_hist_chat.tag_config("msg_meta", foreground="#8b949e" if dark else "#57606a")
 
     def _build_dash_page(self, tab: ctk.CTkFrame) -> None:
         quick = ctk.CTkFrame(tab, corner_radius=10)
@@ -433,6 +446,269 @@ class App:
         )
         self.log.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         self._configure_log_tags()
+
+    def _build_history_page(self, tab: ctk.CTkFrame) -> None:
+        self._selected_chat_id: int | None = None
+        tab.grid_columnconfigure(0, weight=2)
+        tab.grid_columnconfigure(1, weight=3)
+        tab.grid_rowconfigure(0, weight=1)
+
+        left = ctk.CTkFrame(tab, corner_radius=10)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        right = ctk.CTkFrame(tab, corner_radius=10)
+        right.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+
+        top_l = ctk.CTkFrame(left, fg_color="transparent")
+        top_l.pack(fill="x", padx=10, pady=(10, 6))
+        self.v_hist_filter = tk.StringVar(value="Semua")
+        ctk.CTkOptionMenu(
+            top_l,
+            variable=self.v_hist_filter,
+            values=HISTORY_FILTERS,
+            width=125,
+            command=lambda _v: self.refresh_history(),
+        ).pack(side="left")
+        self.v_hist_search = tk.StringVar(value="")
+        ent_s = ctk.CTkEntry(top_l, textvariable=self.v_hist_search, placeholder_text="Cari nama / ID...")
+        ent_s.pack(side="left", fill="x", expand=True, padx=6)
+        ent_s.bind("<Return>", lambda _e: self.refresh_history())
+        ctk.CTkButton(top_l, text="Segarkan", width=75, fg_color="gray40", command=self.refresh_history).pack(
+            side="right"
+        )
+
+        tree_wrap = ctk.CTkFrame(left, fg_color="transparent")
+        tree_wrap.pack(fill="both", expand=True, padx=10)
+        style_treeview(tree_wrap)
+        self.hist_tree = ttk.Treeview(
+            tree_wrap,
+            columns=("contact", "status", "count", "last"),
+            show="headings",
+            height=12,
+            style="Modern.Treeview",
+        )
+        self.hist_tree.heading("contact", text="Kontak")
+        self.hist_tree.heading("status", text="Status")
+        self.hist_tree.heading("count", text="Jml")
+        self.hist_tree.heading("last", text="Terakhir")
+        self.hist_tree.column("contact", width=135, anchor="w")
+        self.hist_tree.column("status", width=80, anchor="center")
+        self.hist_tree.column("count", width=40, anchor="center", stretch=False)
+        self.hist_tree.column("last", width=115, anchor="w")
+        sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.hist_tree.yview)
+        self.hist_tree.configure(yscrollcommand=sb.set)
+        self.hist_tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.hist_tree.bind("<<TreeviewSelect>>", self._on_hist_select)
+
+        bot_l = ctk.CTkFrame(left, fg_color="transparent")
+        bot_l.pack(fill="x", padx=10, pady=(6, 10))
+        self.v_hist_summary = tk.StringVar(value="Belum ada riwayat chat.")
+        ctk.CTkLabel(
+            bot_l, textvariable=self.v_hist_summary, text_color=("gray35", "gray70"), anchor="w"
+        ).pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(
+            bot_l, text="Hapus", width=65, fg_color="#a12622", hover_color="#7d1c19",
+            command=self._hist_delete_contact,
+        ).pack(side="right")
+        ctk.CTkButton(
+            bot_l, text="Hapus Semua", width=95, fg_color="gray40", command=self._hist_delete_all
+        ).pack(side="right", padx=(0, 6))
+
+        # Right pane: conversation + contact memory notes
+        right.grid_columnconfigure(0, weight=1)
+        right.grid_rowconfigure(1, weight=1)
+
+        hdr_r = ctk.CTkFrame(right, fg_color="transparent")
+        hdr_r.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 6))
+        self.v_hist_header = tk.StringVar(value="Pilih kontak di sebelah kiri")
+        ctk.CTkLabel(
+            hdr_r, textvariable=self.v_hist_header, font=("Segoe UI", 13, "bold"), anchor="w"
+        ).pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(
+            hdr_r, text="Tandai Selesai", width=105, fg_color="#1a7f37", hover_color="#136129",
+            command=self._hist_mark_done,
+        ).pack(side="right")
+        ctk.CTkButton(
+            hdr_r, text="Reset Memori AI", width=110, fg_color="gray40", command=self._hist_clear_chat
+        ).pack(side="right", padx=5)
+        ctk.CTkButton(
+            hdr_r, text="Blacklist", width=75, fg_color="#a12622", hover_color="#7d1c19",
+            command=self._hist_add_blacklist,
+        ).pack(side="right")
+
+        self.txt_hist_chat = ctk.CTkTextbox(
+            right, wrap="word", state="disabled", font=("Segoe UI", 12), corner_radius=8
+        )
+        self.txt_hist_chat.grid(row=1, column=0, sticky="nsew", padx=12)
+
+        notes_box = ctk.CTkFrame(right, corner_radius=8)
+        notes_box.grid(row=2, column=0, sticky="ew", padx=12, pady=10)
+        notes_box.columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            notes_box,
+            text="Catatan / Memori Kontak untuk AI (diingat terus saat membalas kontak ini):",
+            font=("Segoe UI", 11, "bold"),
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(8, 4))
+        self.txt_hist_notes = ctk.CTkTextbox(notes_box, height=62, wrap="word", font=("Segoe UI", 12))
+        self.txt_hist_notes.grid(row=1, column=0, sticky="ew", padx=(10, 8), pady=(0, 10))
+        ctk.CTkButton(
+            notes_box, text="Simpan Catatan", width=115, command=self._hist_save_notes
+        ).grid(row=1, column=1, sticky="s", padx=(0, 10), pady=(0, 10))
+        self._configure_log_tags()
+
+    def refresh_history(self) -> None:
+        contacts = memory.list_contacts(
+            filter_mode=self.v_hist_filter.get(),
+            search=self.v_hist_search.get(),
+        )
+        prev = self._selected_chat_id
+        self.hist_tree.delete(*self.hist_tree.get_children())
+        need_attn = 0
+        for row in contacts:
+            cid = row["chat_id"]
+            if row["needs_attention"]:
+                need_attn += 1
+            status_map = {
+                "AI": "✓ AI",
+                "PREMADE": "✓ Premade",
+                "CADANGAN": "⚠ Cadangan",
+                "GAGAL": "✗ Gagal",
+                "LEWATI": "• Lewati",
+            }
+            st_lbl = status_map.get(row["last_status"], row["last_status"] or "-")
+            if row["needs_attention"] and row["last_status"] in ("AI", "PREMADE"):
+                st_lbl = "⚠ Cek"
+            last_short = (row["last_message_at"] or "")[5:16]
+            self.hist_tree.insert(
+                "",
+                "end",
+                iid=str(cid),
+                values=(row["label"] or str(cid), st_lbl, row["message_count"], last_short),
+            )
+        self.v_hist_summary.set(
+            f"Total: {len(contacts)} kontak  |  Perlu dicek: {need_attn}"
+        )
+        rows = self.hist_tree.get_children()
+        if rows:
+            iid = str(prev) if prev is not None and str(prev) in rows else rows[0]
+            self.hist_tree.selection_set(iid)
+            self.hist_tree.focus(iid)
+            self._load_hist_chat(int(iid))
+        else:
+            self._selected_chat_id = None
+            self.v_hist_header.set("Belum ada riwayat chat")
+            self.txt_hist_chat.configure(state="normal")
+            self.txt_hist_chat.delete("1.0", "end")
+            self.txt_hist_chat.configure(state="disabled")
+            self.txt_hist_notes.delete("1.0", "end")
+
+    def _on_hist_select(self, _event=None) -> None:
+        sel = self.hist_tree.selection()
+        if sel:
+            self._load_hist_chat(int(sel[0]))
+
+    def _load_hist_chat(self, chat_id: int) -> None:
+        self._selected_chat_id = chat_id
+        contacts = memory.list_contacts()
+        info = next((c for c in contacts if c["chat_id"] == chat_id), None)
+        label = info["label"] if info else str(chat_id)
+        self.v_hist_header.set(f"{label}  (ID: {chat_id})")
+
+        msgs = memory.get_chat_messages(chat_id)
+        self.txt_hist_chat.configure(state="normal")
+        self.txt_hist_chat.delete("1.0", "end")
+        for m in msgs:
+            ts = (m["created_at"] or "")[5:16]
+            if m["role"] == "user":
+                self.txt_hist_chat.insert("end", f"[{ts}] MASUK: ", "msg_user")
+                self.txt_hist_chat.insert("end", f"{m['content']}\n")
+                if m["reply_kind"] == "LEWATI":
+                    self.txt_hist_chat.insert("end", "   ↳ (Dilewati: tidak cocok aturan)\n\n", "msg_meta")
+            else:
+                kind = m["reply_kind"] or "BOT"
+                src = f" - {m['source']}" if m["source"] else ""
+                tag = "msg_warn" if kind in ("CADANGAN", "GAGAL") else "msg_bot"
+                self.txt_hist_chat.insert("end", f"[{ts}] BOT [{kind}{src}]: ", tag)
+                self.txt_hist_chat.insert("end", f"{m['content']}\n\n")
+        self.txt_hist_chat.configure(state="disabled")
+        self.txt_hist_chat.see("end")
+
+        self.txt_hist_notes.delete("1.0", "end")
+        if info and info.get("notes"):
+            self.txt_hist_notes.insert("1.0", info["notes"])
+
+    def _hist_save_notes(self) -> None:
+        if self._selected_chat_id is None:
+            return
+        notes = self.txt_hist_notes.get("1.0", "end").strip()
+        memory.set_contact_notes(self._selected_chat_id, notes)
+        self.flash("Catatan memori kontak disimpan.")
+
+    def _hist_mark_done(self) -> None:
+        if self._selected_chat_id is None:
+            return
+        memory.set_needs_attention(self._selected_chat_id, False)
+        self.refresh_history()
+        self.flash("Kontak ditandai selesai.")
+
+    def _hist_clear_chat(self) -> None:
+        if self._selected_chat_id is None:
+            return
+        if not messagebox.askyesno(
+            "Reset Memori AI",
+            "Hapus riwayat percakapan kontak ini? (Catatan kontak tetap disimpan)",
+        ):
+            return
+        memory.clear_chat_history(self._selected_chat_id, keep_notes=True)
+        self.refresh_history()
+        self.flash("Riwayat percakapan kontak dihapus.")
+
+    def _hist_delete_contact(self) -> None:
+        if self._selected_chat_id is None:
+            return
+        cid = self._selected_chat_id
+        if not messagebox.askyesno(
+            "Hapus Kontak",
+            "Hapus kontak ini beserta seluruh riwayat & catatannya dari daftar?",
+        ):
+            return
+        memory.clear_chat_history(cid, keep_notes=False)
+        self._selected_chat_id = None
+        self.refresh_history()
+        self.flash("Kontak dihapus dari daftar.")
+
+    def _hist_delete_all(self) -> None:
+        contacts = memory.list_contacts()
+        if not contacts:
+            return
+        if not messagebox.askyesno(
+            "Hapus Semua Riwayat",
+            f"Hapus semua {len(contacts)} kontak beserta riwayat & catatannya dari daftar?",
+        ):
+            return
+        for row in contacts:
+            memory.clear_chat_history(row["chat_id"], keep_notes=False)
+        self._selected_chat_id = None
+        self.refresh_history()
+        self.flash("Semua riwayat kontak dihapus.")
+
+    def _hist_add_blacklist(self) -> None:
+        if self._selected_chat_id is None:
+            return
+        cid = self._selected_chat_id
+        bl = list(self.cfg.get("blacklist_user_ids") or [])
+        if cid in bl:
+            messagebox.showinfo("Sudah di Blacklist", f"ID {cid} sudah ada di blacklist.")
+            return
+        if not messagebox.askyesno("Tambah ke Blacklist", f"Blokir auto-reply untuk ID {cid}?"):
+            return
+        bl.append(cid)
+        self.cfg["blacklist_user_ids"] = bl
+        save_fields(self.cfg, "blacklist_user_ids")
+        self.load_settings()
+        memory.set_needs_attention(cid, False)
+        self.refresh_history()
+        self.flash(f"ID {cid} ditambahkan ke blacklist.")
 
     def _build_rules_page(self, tab: ctk.CTkFrame) -> None:
         tab.grid_columnconfigure(0, weight=2)
@@ -573,6 +849,7 @@ class App:
         self.ai_tabs.pack(fill="both", expand=True)
         t_sources = self.ai_tabs.add("1. Sumber AI & Urutan Fallback")
         t_prompt = self.ai_tabs.add("2. Pre-Prompt, Info Usaha & Live Test")
+        t_skills = self.ai_tabs.add("3. Skills (skills/*.md)")
 
         self.ai_sources_panel = AISourcesPanel(
             t_sources, self, prompt_panel_getter=lambda: self.ai_prompt_panel
@@ -583,6 +860,9 @@ class App:
             t_prompt, self, sources_panel_getter=lambda: self.ai_sources_panel
         )
         self.ai_prompt_panel.pack(fill="both", expand=True, padx=6, pady=6)
+
+        self.ai_skills_panel = SkillsPanel(t_skills, self)
+        self.ai_skills_panel.pack(fill="both", expand=True, padx=6, pady=6)
 
     def _build_settings_page(self, tab: ctk.CTkFrame) -> None:
         c_mode = ctk.CTkFrame(tab, corner_radius=10)
@@ -664,10 +944,15 @@ class App:
             var.trace_add("write", lambda *_: self._mark_settings_dirty())
 
     def _on_ctrl_s(self, _event=None) -> None:
-        if self.active_page == "rules":
+        if self.active_page == "history":
+            self._hist_save_notes()
+        elif self.active_page == "rules":
             self.save_rule()
         elif self.active_page == "ai":
-            self.ai_prompt_panel.save_prompt()
+            if self.ai_tabs.get().startswith("3."):
+                self.ai_skills_panel.save_current()
+            else:
+                self.ai_prompt_panel.save_prompt()
         elif self.active_page == "settings":
             self.save_settings()
 

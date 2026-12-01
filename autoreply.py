@@ -6,7 +6,6 @@ import random
 import re
 import sys
 import time
-from collections import deque
 from pathlib import Path
 
 from pyrogram import Client, filters
@@ -14,6 +13,8 @@ from pyrogram.handlers import MessageHandler
 from pyrogram.errors import FloodWait
 
 import engine
+import memory
+import skills
 from envutil import as_int, env, load_env, setup_console
 
 BASE = Path(__file__).resolve().parent
@@ -129,11 +130,22 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 
-def build_system_prompt(llm: dict, rule: dict) -> str:
+def build_system_prompt(
+    llm: dict,
+    rule: dict,
+    contact_notes: str = "",
+    active_skills: list[dict] | None = None,
+) -> str:
     parts = [str(llm.get("system_prompt") or DEFAULT_SYSTEM_PROMPT).strip()]
     knowledge = str(llm.get("knowledge") or "").strip()
     if knowledge:
         parts.append("Informasi yang boleh kamu pakai:\n" + knowledge)
+    if contact_notes.strip():
+        parts.append("Catatan memori untuk kontak ini:\n" + contact_notes.strip())
+    for sk in active_skills or []:
+        body = str(sk.get("body") or "").strip()
+        if body:
+            parts.append(f"Panduan topik [{sk.get('name', 'skill')}]:\n{body}")
     hint = str(rule.get("prompt") or "").strip()
     if hint:
         parts.append("Instruksi khusus untuk pesan ini: " + hint)
@@ -189,7 +201,6 @@ def build_app(config: dict) -> Client:
     app = Client(session_name, api_id=api_id, api_hash=api_hash, workdir=str(BASE))
     last_reply: dict[int, float] = {}
     seen: dict[int, set[int]] = {}
-    histories: dict[int, deque] = {}
     in_flight: set[int] = set()
 
     async def handle(client: Client, message) -> None:
@@ -227,6 +238,11 @@ def build_app(config: dict) -> Client:
             if text.strip():
                 logger.info("[LEWATI] %s (%s) | tidak ada aturan cocok (mode=%s) | input=%s",
                             label, scope, mode, excerpt(text, 120))
+                if not in_group:
+                    memory.record_interaction(
+                        message.chat.id, label, in_group, text,
+                        reply_kind="LEWATI", tg_message_id=message.id,
+                    )
             return
 
         use_ai = rule.get("type") == "ai" or bool(rule.get("ai"))
@@ -255,7 +271,7 @@ def build_app(config: dict) -> Client:
 
             reply_text = str(rule.get("reply") or "").strip()
             reply_kind = "PREMADE"
-            history = None
+            source_label = ""
             user_prompt = text[:2000]
 
             if use_ai:
@@ -265,19 +281,25 @@ def build_app(config: dict) -> Client:
                     reply_text = reply_text or str(llm.get("fallback") or "").strip()
                     reply_kind = "CADANGAN"
                 else:
-                    history = histories.setdefault(
-                        message.chat.id,
-                        deque(maxlen=max(2, int(llm.get("history_messages", 6))) * 2),
+                    history = memory.get_ai_history(
+                        message.chat.id, limit_pairs=int(llm.get("history_messages", 6))
                     )
-                    messages = [{"role": "system", "content": build_system_prompt(llm, rule)}]
+                    contact_notes = memory.get_contact_notes(message.chat.id)
+                    matched_skills = skills.pick_skills(text)
+                    sys_prompt = build_system_prompt(llm, rule, contact_notes, matched_skills)
+                    messages = [{"role": "system", "content": sys_prompt}]
                     messages.extend(history)
                     messages.append({"role": "user", "content": user_prompt})
                     active_engines = sum(
                         1 for e in llm.get("engines") or []
                         if engine.normalize(e).get("enabled", True)
                     )
-                    logger.info("[AI]     Meminta balasan (riwayat=%d pesan, sumber aktif=%d)",
-                                len(history), active_engines)
+                    skill_info = (
+                        f", skill=[{', '.join(s['name'] for s in matched_skills)}]"
+                        if matched_skills else ""
+                    )
+                    logger.info("[AI]     Meminta balasan (riwayat=%d pesan, sumber aktif=%d%s)",
+                                len(history), active_engines, skill_info)
                     started = time.monotonic()
                     try:
                         generated, source = await asyncio.to_thread(
@@ -289,6 +311,7 @@ def build_app(config: dict) -> Client:
                         if generated:
                             reply_text = generated
                             reply_kind = "AI"
+                            source_label = source
                             logger.info("[AI OK]  Sumber: %s | %.1f dtk | %d karakter",
                                         source, time.monotonic() - started, len(reply_text))
                         else:
@@ -309,11 +332,24 @@ def build_app(config: dict) -> Client:
             try:
                 delay = await reply_later(message, reply_text, config.get("delay_seconds"))
                 last_reply[message.chat.id] = time.monotonic()
-                if reply_kind == "AI" and history is not None:
-                    history.append({"role": "user", "content": user_prompt})
-                    history.append({"role": "assistant", "content": reply_text})
+                memory.record_interaction(
+                    message.chat.id, label, in_group, text,
+                    reply_text=reply_text,
+                    reply_kind=reply_kind,
+                    rule_name=rule.get("name", ""),
+                    source=source_label,
+                    tg_message_id=message.id,
+                )
                 logger.info("[TERKIRIM] %s (delay=%.1f dtk)", label, delay)
             except Exception as exc:
+                memory.record_interaction(
+                    message.chat.id, label, in_group, text,
+                    reply_text=f"[GAGAL KIRIM] {exc}",
+                    reply_kind="GAGAL",
+                    rule_name=rule.get("name", ""),
+                    source=source_label,
+                    tg_message_id=message.id,
+                )
                 logger.error("[GAGAL]  %s -> %s", label, exc)
         finally:
             in_flight.discard(message.chat.id)
@@ -336,6 +372,7 @@ async def run_bot() -> None:
     PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     try:
         load_env(str(BASE / ".env"))
+        memory.init_db()
 
         config = load_config()
         app = build_app(config)

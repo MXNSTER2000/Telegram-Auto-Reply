@@ -3,11 +3,12 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
 import engine
+import skills
 from envutil import set_env_values
 
 BASE = Path(__file__).resolve().parent
@@ -1202,3 +1203,252 @@ class AccountDialog(ctk.CTkToplevel):
         ):
             self.destroy()
             self.app.open_login_window()
+
+
+class SkillsPanel(ctk.CTkFrame):
+    """Embeddable editor and .md importer for Prompt Skills (skills/*.md)."""
+
+    def __init__(self, parent, app) -> None:
+        super().__init__(parent, fg_color="transparent")
+        self.app = app
+        self.items: list[dict] = []
+        self.index: int | None = None
+        self._loading = False
+        self._build()
+        self.refresh_skills()
+
+    def _build(self) -> None:
+        self.grid_columnconfigure(0, weight=2)
+        self.grid_columnconfigure(1, weight=3)
+        self.grid_rowconfigure(0, weight=1)
+
+        left = ctk.CTkFrame(self, corner_radius=8)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        right = ctk.CTkFrame(self, corner_radius=8)
+        right.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+
+        ctk.CTkLabel(
+            left, text="Daftar Skills (skills/*.md)", font=("Segoe UI", 12, "bold")
+        ).pack(anchor="w", padx=10, pady=(10, 6))
+
+        tree_wrap = ctk.CTkFrame(left, fg_color="transparent")
+        tree_wrap.pack(fill="both", expand=True, padx=10)
+        style_treeview(tree_wrap)
+        self.tree = ttk.Treeview(
+            tree_wrap, columns=("name", "status"), show="headings", height=10, style="Modern.Treeview"
+        )
+        self.tree.heading("name", text="Skill")
+        self.tree.heading("status", text="Status")
+        self.tree.column("name", width=155, anchor="w")
+        self.tree.column("status", width=90, anchor="center")
+        sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+
+        lbar = ctk.CTkFrame(left, fg_color="transparent")
+        lbar.pack(fill="x", padx=10, pady=10)
+        ctk.CTkButton(lbar, text="+ Tambah", width=75, command=self.add_skill).pack(side="left")
+        ctk.CTkButton(lbar, text="Impor .md...", width=92, fg_color="gray40", command=self.import_md).pack(
+            side="left", padx=4
+        )
+        ctk.CTkButton(
+            lbar, text="Hapus", width=62, fg_color="#a12622", hover_color="#7d1c19", command=self.delete_current
+        ).pack(side="left")
+        ctk.CTkButton(lbar, text="↻", width=32, fg_color="gray40", command=self.refresh_skills).pack(
+            side="right"
+        )
+
+        # Right: Skill editor
+        right.grid_columnconfigure(1, weight=1)
+        right.grid_rowconfigure(3, weight=1)
+
+        top_r = ctk.CTkFrame(right, fg_color="transparent")
+        top_r.grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 4))
+        self.v_enabled = tk.BooleanVar(value=True)
+        self.v_always = tk.BooleanVar(value=False)
+        ctk.CTkSwitch(
+            top_r, text="Aktif", variable=self.v_enabled, width=70, command=self._mark_dirty
+        ).pack(side="left")
+        ctk.CTkSwitch(
+            top_r, text="Selalu aktif (tanpa pemicu)", variable=self.v_always, command=self._on_always_toggle
+        ).pack(side="left", padx=(14, 0))
+
+        ctk.CTkLabel(right, text="Nama skill:").grid(row=1, column=0, sticky="w", padx=(10, 0), pady=4)
+        self.v_name = tk.StringVar()
+        ctk.CTkEntry(right, textvariable=self.v_name).grid(row=1, column=1, sticky="ew", padx=10, pady=4)
+
+        ctk.CTkLabel(right, text="Kata kunci pemicu:").grid(row=2, column=0, sticky="w", padx=(10, 0), pady=4)
+        self.v_triggers = tk.StringVar()
+        self.ent_triggers = ctk.CTkEntry(
+            right, textvariable=self.v_triggers, placeholder_text="harga, katalog, ongkir"
+        )
+        self.ent_triggers.grid(row=2, column=1, sticky="ew", padx=10, pady=4)
+
+        ctk.CTkLabel(right, text="Isi Panduan\n(Markdown):", justify="left").grid(
+            row=3, column=0, sticky="nw", padx=(10, 0), pady=4
+        )
+        self.txt_body = ctk.CTkTextbox(right, wrap="word", font=("Segoe UI", 12))
+        self.txt_body.grid(row=3, column=1, sticky="nsew", padx=10, pady=4)
+
+        sbar = ctk.CTkFrame(right, fg_color="transparent")
+        sbar.grid(row=4, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
+        ctk.CTkButton(sbar, text="Simpan Skill (Ctrl+S)", width=155, command=self.save_current).pack(side="left")
+        self.v_dirty = tk.StringVar(value="")
+        self.lbl_dirty = ctk.CTkLabel(sbar, textvariable=self.v_dirty, text_color="#d29922")
+        self.lbl_dirty.pack(side="left", padx=(10, 0))
+
+        self.txt_body.bind("<KeyRelease>", lambda _e: self._mark_dirty())
+        self.v_name.trace_add("write", lambda *_: self._mark_dirty())
+        self.v_triggers.trace_add("write", lambda *_: self._mark_dirty())
+
+    def _mark_dirty(self) -> None:
+        if self._loading:
+            return
+        self.v_dirty.set("● Belum disimpan")
+        self.lbl_dirty.configure(text_color="#d29922")
+
+    def _on_always_toggle(self) -> None:
+        self.ent_triggers.configure(state="disabled" if self.v_always.get() else "normal")
+        self._mark_dirty()
+
+    def refresh_skills(self, select_slug: str | None = None) -> None:
+        self.items = skills.load_skills()
+        self.tree.delete(*self.tree.get_children())
+        for i, sk in enumerate(self.items):
+            if not sk.get("enabled", True):
+                st = "Nonaktif"
+            elif sk.get("always_on"):
+                st = "Selalu Aktif"
+            else:
+                st = "Aktif"
+            self.tree.insert("", "end", iid=str(i), values=(sk["name"], st))
+
+        rows = self.tree.get_children()
+        if rows:
+            target_idx = 0
+            if select_slug:
+                for idx, sk in enumerate(self.items):
+                    if sk.get("slug") == select_slug:
+                        target_idx = idx
+                        break
+            elif self.index is not None and 0 <= self.index < len(self.items):
+                target_idx = self.index
+            iid = str(target_idx)
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            self._load_skill(target_idx)
+        else:
+            self._loading = True
+            self.index = None
+            self.v_name.set("")
+            self.v_triggers.set("")
+            self.txt_body.delete("1.0", "end")
+            self.v_dirty.set("")
+            self._loading = False
+
+    def _on_select(self, _event=None) -> None:
+        sel = self.tree.selection()
+        if sel:
+            self._load_skill(int(sel[0]))
+
+    def _load_skill(self, idx: int) -> None:
+        if not (0 <= idx < len(self.items)):
+            return
+        self._loading = True
+        try:
+            sk = self.items[idx]
+            self.index = idx
+            self.v_enabled.set(bool(sk.get("enabled", True)))
+            self.v_always.set(bool(sk.get("always_on", False)))
+            self.v_name.set(str(sk.get("name", "")))
+            self.v_triggers.set(", ".join(sk.get("triggers") or []))
+            self.txt_body.delete("1.0", "end")
+            self.txt_body.insert("1.0", sk.get("body", ""))
+            self.ent_triggers.configure(state="disabled" if self.v_always.get() else "normal")
+            self.v_dirty.set("")
+        finally:
+            self._loading = False
+
+    def add_skill(self) -> None:
+        slug = f"skill-{len(self.items) + 1}"
+        skills.save_skill(
+            slug=slug,
+            name=slug,
+            enabled=True,
+            triggers=["kata1", "kata2"],
+            always_on=False,
+            body="Tulis panduan atau informasi produk di sini.",
+        )
+        self.refresh_skills(select_slug=slug)
+        self.app.flash(f"Skill '{slug}' ditambahkan.")
+
+    def import_md(self) -> None:
+        path_str = filedialog.askopenfilename(
+            title="Pilih file Markdown (.md)",
+            filetypes=[("Markdown files", "*.md"), ("All files", "*.*")],
+            parent=self.winfo_toplevel(),
+        )
+        if not path_str:
+            return
+        src = Path(path_str)
+        try:
+            raw = src.read_text(encoding="utf-8")
+        except OSError as exc:
+            messagebox.showerror("Gagal membaca", f"Tidak bisa membaca file: {exc}", parent=self.winfo_toplevel())
+            return
+        parsed = skills.parse_skill_markdown(raw, src.stem)
+        saved = skills.save_skill(
+            slug=src.stem,
+            name=parsed["name"],
+            enabled=parsed["enabled"],
+            triggers=parsed["triggers"],
+            always_on=parsed["always_on"],
+            body=parsed["body"] or raw,
+        )
+        self.refresh_skills(select_slug=saved.stem)
+        self.app.flash(f"Skill '{saved.stem}.md' diimpor.")
+
+    def delete_current(self) -> None:
+        if self.index is None or not (0 <= self.index < len(self.items)):
+            return
+        sk = self.items[self.index]
+        if not messagebox.askyesno(
+            "Hapus Skill",
+            f"Hapus file skill '{sk['name']}' ({Path(sk['path']).name})?",
+            parent=self.winfo_toplevel(),
+        ):
+            return
+        skills.delete_skill(sk["path"])
+        self.index = None
+        self.refresh_skills()
+        self.app.flash("Skill dihapus.")
+
+    def save_current(self) -> None:
+        name = self.v_name.get().strip()
+        if not name:
+            messagebox.showerror("Nama kosong", "Nama skill tidak boleh kosong.", parent=self.winfo_toplevel())
+            return
+        body = self.txt_body.get("1.0", "end").strip()
+        if not body:
+            messagebox.showerror("Isi kosong", "Isi panduan skill tidak boleh kosong.", parent=self.winfo_toplevel())
+            return
+        triggers = [t.strip() for t in self.v_triggers.get().split(",") if t.strip()]
+        old_path = None
+        slug = skills.slugify_name(name)
+        if self.index is not None and 0 <= self.index < len(self.items):
+            old_path = self.items[self.index].get("path")
+            slug = self.items[self.index].get("slug") or slug
+        skills.save_skill(
+            slug=slug,
+            name=name,
+            enabled=bool(self.v_enabled.get()),
+            triggers=triggers,
+            always_on=bool(self.v_always.get()),
+            body=body,
+        )
+        self.v_dirty.set("✓ Tersimpan")
+        self.lbl_dirty.configure(text_color="#3fb950")
+        self.refresh_skills(select_slug=slug)
+        self.app.flash("Skill disimpan.")

@@ -19,6 +19,8 @@ import engine
 import envutil
 import gui
 import login_gui
+import memory
+import skills
 
 
 class ListHandler(logging.Handler):
@@ -106,78 +108,87 @@ class AutoReplyLogicTests(unittest.TestCase):
             orig_load = autoreply.load_config
             orig_reply_later = autoreply.reply_later
             orig_generate = engine.generate
+            orig_db_path = memory.DB_PATH
             log_handler = ListHandler()
             autoreply.logger.handlers.clear()
             autoreply.logger.setLevel(logging.INFO)
             autoreply.logger.addHandler(log_handler)
 
-            try:
-                autoreply.load_config = lambda: cfg
-                app = autoreply.build_app(cfg)
-                handler_fn = app.dispatcher.groups[0][0].callback
+            with tempfile.TemporaryDirectory() as tmp:
+                memory.DB_PATH = Path(tmp) / "test_chats.db"
+                memory.init_db(memory.DB_PATH)
+                try:
+                    autoreply.load_config = lambda: cfg
+                    app = autoreply.build_app(cfg)
+                    handler_fn = app.dispatcher.groups[0][0].callback
 
-                sent: list[tuple[int, str]] = []
-                fail_next = {"flag": False}
+                    sent: list[tuple[int, str]] = []
+                    fail_next = {"flag": False}
 
-                async def fake_reply_later(msg, text, _delay_range):
-                    if fail_next["flag"]:
-                        raise RuntimeError("simulasi gagal kirim")
-                    sent.append((msg.chat.id, text))
-                    return 0.0
+                    async def fake_reply_later(msg, text, _delay_range):
+                        if fail_next["flag"]:
+                            raise RuntimeError("simulasi gagal kirim")
+                        sent.append((msg.chat.id, text))
+                        return 0.0
 
-                autoreply.reply_later = fake_reply_later
-                engine.generate = lambda *a, **kw: ("Jawaban AI mock", "MockAI")
+                    autoreply.reply_later = fake_reply_later
+                    engine.generate = lambda *a, **kw: ("Jawaban AI mock", "MockAI")
 
-                def make_msg(chat_id: int, msg_id: int, text: str):
-                    return SimpleNamespace(
-                        id=msg_id,
-                        text=text,
-                        caption=None,
-                        service=None,
-                        from_user=SimpleNamespace(id=chat_id, is_bot=False),
-                        chat=SimpleNamespace(
-                            id=chat_id,
-                            type=SimpleNamespace(name="PRIVATE"),
-                            username=f"user{chat_id}",
-                            first_name="Tes",
-                            last_name=None,
-                            title=None,
-                        ),
-                    )
+                    def make_msg(chat_id: int, msg_id: int, text: str):
+                        return SimpleNamespace(
+                            id=msg_id,
+                            text=text,
+                            caption=None,
+                            service=None,
+                            from_user=SimpleNamespace(id=chat_id, is_bot=False),
+                            chat=SimpleNamespace(
+                                id=chat_id,
+                                type=SimpleNamespace(name="PRIVATE"),
+                                username=f"user{chat_id}",
+                                first_name="Tes",
+                                last_name=None,
+                                title=None,
+                            ),
+                        )
 
-                # Blacklisted user ignored
-                await handler_fn(app, make_msg(999, 1, "halo"))
-                self.assertEqual(len(sent), 0)
+                    # Blacklisted user ignored
+                    await handler_fn(app, make_msg(999, 1, "halo"))
+                    self.assertEqual(len(sent), 0)
 
-                # Empty text on AI rule must not lock cooldown
-                await handler_fn(app, make_msg(100, 1, ""))
-                self.assertEqual(len(sent), 0)
+                    # Empty text on AI rule must not lock cooldown
+                    await handler_fn(app, make_msg(100, 1, ""))
+                    self.assertEqual(len(sent), 0)
 
-                # Failed send must not lock cooldown
-                fail_next["flag"] = True
-                await handler_fn(app, make_msg(100, 2, "halo kak"))
-                self.assertEqual(len(sent), 0)
+                    # Failed send must not lock cooldown
+                    fail_next["flag"] = True
+                    await handler_fn(app, make_msg(100, 2, "halo kak"))
+                    self.assertEqual(len(sent), 0)
 
-                # Subsequent message succeeds
-                fail_next["flag"] = False
-                await handler_fn(app, make_msg(100, 3, "halo kak lagi"))
-                self.assertEqual(sent[-1], (100, "Halo juga!"))
+                    # Subsequent message succeeds
+                    fail_next["flag"] = False
+                    await handler_fn(app, make_msg(100, 3, "halo kak lagi"))
+                    self.assertEqual(sent[-1], (100, "Halo juga!"))
 
-                # Cooldown now active
-                await handler_fn(app, make_msg(100, 4, "halo lagi"))
-                self.assertEqual(len(sent), 1)
+                    # Cooldown now active
+                    await handler_fn(app, make_msg(100, 4, "halo lagi"))
+                    self.assertEqual(len(sent), 1)
 
-                # AI flow
-                await handler_fn(app, make_msg(200, 1, "bisa bantu jelaskan?"))
-                self.assertEqual(sent[-1], (200, "Jawaban AI mock"))
+                    # AI flow
+                    await handler_fn(app, make_msg(200, 1, "bisa bantu jelaskan?"))
+                    self.assertEqual(sent[-1], (200, "Jawaban AI mock"))
 
-                joined = "\n".join(log_handler.records)
-                for tag in ("[MASUK]", "[ATURAN]", "[AI]", "[AI OK]", "[KELUAR]", "[TERKIRIM]", "[LEWATI]", "[GAGAL]"):
-                    self.assertIn(tag, joined)
-            finally:
-                autoreply.load_config = orig_load
-                autoreply.reply_later = orig_reply_later
-                engine.generate = orig_generate
+                    # Persistent memory & history assertions
+                    self.assertEqual(len(memory.get_ai_history(200, 6, memory.DB_PATH)), 2)
+                    self.assertEqual(len(memory.list_contacts("Perlu Dicek", "", memory.DB_PATH)), 0)
+
+                    joined = "\n".join(log_handler.records)
+                    for tag in ("[MASUK]", "[ATURAN]", "[AI]", "[AI OK]", "[KELUAR]", "[TERKIRIM]", "[LEWATI]", "[GAGAL]"):
+                        self.assertIn(tag, joined)
+                finally:
+                    autoreply.load_config = orig_load
+                    autoreply.reply_later = orig_reply_later
+                    engine.generate = orig_generate
+                    memory.DB_PATH = orig_db_path
 
         asyncio.run(scenario())
 
@@ -232,8 +243,8 @@ class GuiHelpersAndSmokeTests(unittest.TestCase):
         root.withdraw()
         try:
             app = gui.App(root)
-            self.assertEqual(len(app.pages), 4)
-            for page_key in ("dash", "rules", "ai", "settings"):
+            self.assertEqual(len(app.pages), 5)
+            for page_key in ("dash", "history", "rules", "ai", "settings"):
                 app.select_page(page_key)
                 self.assertEqual(app.active_page, page_key)
 
@@ -279,6 +290,64 @@ class GuiHelpersAndSmokeTests(unittest.TestCase):
             except Exception:
                 pass
             root2.destroy()
+
+
+class MemoryAndSkillsTests(unittest.TestCase):
+    def test_memory_crud_notes_and_attention(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "chats.db"
+            memory.init_db(db)
+            memory.record_interaction(111, "@budi", False, "halo", "hai!", "AI", "ai-chat", "Groq", 1, db)
+            memory.record_interaction(222, "@sari", False, "stok?", "cadangan", "CADANGAN", "ai-chat", "", 2, db)
+
+            self.assertEqual(len(memory.list_contacts("Semua", "", db)), 2)
+            attn = memory.list_contacts("Perlu Dicek", "", db)
+            self.assertEqual([c["chat_id"] for c in attn], [222])
+
+            memory.set_contact_notes(111, "Pelanggan tetap Bandung", db)
+            self.assertEqual(memory.get_contact_notes(111, db), "Pelanggan tetap Bandung")
+            self.assertEqual(len(memory.get_ai_history(111, 4, db)), 2)
+
+            memory.set_needs_attention(222, False, db)
+            self.assertEqual(memory.list_contacts("Perlu Dicek", "", db), [])
+
+            memory.clear_chat_history(111, keep_notes=True, db_path=db)
+            self.assertEqual(memory.get_ai_history(111, 4, db), [])
+            self.assertEqual(memory.get_contact_notes(111, db), "Pelanggan tetap Bandung")
+
+    def test_skills_parsing_and_trigger_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp)
+            (sdir / "harga.md").write_text(
+                "---\nname: katalog\nenabled: true\ntriggers: harga, ongkir\n---\nHarga mulai 50rb.",
+                encoding="utf-8",
+            )
+            (sdir / "off.md").write_text(
+                "---\nname: off\nenabled: false\nalways_on: true\n---\nNonaktif.",
+                encoding="utf-8",
+            )
+            (sdir / "always.md").write_text(
+                "---\nname: gaya\nenabled: true\nalways_on: true\n---\nSelalu ramah.",
+                encoding="utf-8",
+            )
+            matched = skills.pick_skills("kak ongkir ke bandung berapa?", sdir)
+            names = [s["name"] for s in matched]
+            self.assertIn("katalog", names)
+            self.assertIn("gaya", names)
+            self.assertNotIn("off", names)
+
+            prompt = autoreply.build_system_prompt(
+                {"system_prompt": "Sys"}, {"prompt": ""}, contact_notes="VIP", active_skills=matched
+            )
+            self.assertIn("Catatan memori untuk kontak ini:\nVIP", prompt)
+            self.assertIn("Panduan topik [katalog]:\nHarga mulai 50rb.", prompt)
+
+            saved = skills.save_skill(
+                "baru", "Skill Baru", True, ["tes"], False, "Isi skill baru", skills_dir=sdir
+            )
+            self.assertTrue(saved.exists())
+            skills.delete_skill(saved)
+            self.assertFalse(saved.exists())
 
 
 if __name__ == "__main__":

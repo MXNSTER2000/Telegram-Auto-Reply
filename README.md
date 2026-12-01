@@ -8,6 +8,8 @@ Aplikasi auto-reply untuk akun Telegram pribadi (userbot) berbasis Python (`kuri
 - **Selector Sumber AI & Fallback Chain**: Mendukung API OpenAI-compatible (Groq, OpenRouter, Gemini, DeepSeek, OpenAI, Cerebras, Mistral, Kustom), server lokal (Ollama, LM Studio), serta CLI (`claude`, `codex`, `gemini`, `copilot`, `opencode`).
 - **Editor Pre-Prompt & Konteks Usaha**: Template pre-prompt siap pakai, info usaha/FAQ, parameter (`temperature`, `max_tokens`, `history_messages`), serta tombol uji langsung.
 - **Kontrol Anti-Spam**: *Cooldown* per chat, jeda acak sebelum mengirim, filter grup/bot/pesan servis, dan *blacklist* ID user.
+- **Persistent Memory & Riwayat Chat (`chats.db`)**: Menyimpan riwayat percakapan & catatan per kontak di SQLite lokal agar AI tetap ingat setelah restart, lengkap dengan halaman **Riwayat Chat** untuk melihat siapa saja yang chat saat Anda pergi.
+- **Prompt Skills (`skills/*.md`)**: Modul pengetahuan topik berbasis Markdown yang hanya disuntikkan ke AI saat kata kunci pemicunya relevan (hemat token).
 - **Log Terstruktur**: Menampilkan alur `[MASUK]`, `[ATURAN]`, `[AI TRY/OK/FAIL/FALLBACK]`, `[KELUAR]`, `[TERKIRIM]`, `[LEWATI]`, dan `[GAGAL]` dengan pewarnaan & toggle *Auto-scroll*.
 
 ## Struktur File
@@ -39,11 +41,12 @@ Aplikasi auto-reply untuk akun Telegram pribadi (userbot) berbasis Python (`kuri
 3. Pada panel kanan (**Pre-Prompt, Info Usaha & Parameter**), atur gaya balasan, info usaha/FAQ, lalu uji langsung di kotak **Uji Live Pre-Prompt & Rantai AI** (tekan `Ctrl+S` untuk menyimpan tab aktif).
 
 ## Menjalankan Aplikasi
-- **Mode GUI**: Klik ganda `Auto Reply.bat` lalu tekan **Mulai**. Navigasi sidebar terdiri dari 4 halaman:
+- **Mode GUI**: Klik ganda `Auto Reply.bat` lalu tekan **Mulai**. Navigasi sidebar terdiri dari 5 halaman:
   1. **Dasbor & Log** — kontrol cepat mode (*switch* Premade/AI) & AI utama, filter log (`Semua`, `Chat`, `AI`, `Error`), dan monitor log berwarna.
-  2. **Aturan Balasan** — daftar aturan, editor lengkap, dan **Uji Aturan Cepat**.
-  3. **Kelola AI & Pre-Prompt** — pengelola sumber AI berurutan, editor pre-prompt/konteks, dan uji live inline.
-  4. **Pengaturan Bot** — mode balasan, cooldown/delay, filter grup/bot/servis, dan blacklist ID user.
+  2. **Riwayat Chat** — rekap daftar pengirim, isi pesan masuk & balasan bot secara utuh, status *Perlu Dicek*, serta editor catatan memori kontak untuk AI.
+  3. **Aturan Balasan** — daftar aturan, editor lengkap, dan **Uji Aturan Cepat**.
+  4. **Kelola AI & Pre-Prompt** — pengelola sumber AI berurutan, editor pre-prompt/konteks, dan uji live inline.
+  5. **Pengaturan Bot** — mode balasan, cooldown/delay, filter grup/bot/servis, dan blacklist ID user.
   - Pilihan **Tema** (`System`, `Dark`, `Light`) tersedia di bagian bawah sidebar.
 - **Mode Terminal**: Jalankan `start.bat`.
 
