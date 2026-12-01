@@ -8,8 +8,8 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
 
+import customtkinter as ctk
 from pyrogram import Client
 from pyrogram.errors import (
     ApiIdInvalid,
@@ -38,6 +38,15 @@ def get_session_name() -> str:
         return "autoreply"
 
 
+def get_theme() -> str:
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        t = str(data.get("ui_theme") or "System")
+        return t if t in ("System", "Dark", "Light") else "System"
+    except (OSError, ValueError):
+        return "System"
+
+
 def describe_error(exc: Exception) -> str:
     if isinstance(exc, ApiIdInvalid):
         return "API ID / API hash salah. Periksa lagi di my.telegram.org."
@@ -55,7 +64,7 @@ def describe_error(exc: Exception) -> str:
 
 
 class LoginApp:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: ctk.CTk) -> None:
         self.root = root
         self.events: queue.Queue = queue.Queue()
         self.aq: asyncio.Queue | None = None
@@ -64,18 +73,32 @@ class LoginApp:
         self.client: Client | None = None
         self.stage = "creds"
 
+        ctk.set_appearance_mode(get_theme())
+        ctk.set_default_color_theme("blue")
+
         root.title("Login Telegram - Auto Reply")
-        root.geometry("480x340")
+        root.geometry("500x380")
         root.resizable(False, False)
-        root.configure(padx=18, pady=14)
+
+        outer = ctk.CTkFrame(root, fg_color="transparent")
+        outer.pack(fill="both", expand=True, padx=20, pady=18)
+
+        ctk.CTkLabel(
+            outer, text="Login Akun Telegram", font=("Segoe UI", 17, "bold"), anchor="w"
+        ).pack(anchor="w")
 
         self.status = tk.StringVar(value="Isi data dari my.telegram.org > API development tools.")
-        self.status_label = tk.Label(
-            root, textvariable=self.status, fg="#444", justify="left", wraplength=440
+        self.status_label = ctk.CTkLabel(
+            outer,
+            textvariable=self.status,
+            text_color=("gray35", "gray70"),
+            justify="left",
+            wraplength=450,
+            anchor="w",
         )
-        self.status_label.pack(anchor="w", pady=(0, 10))
+        self.status_label.pack(anchor="w", pady=(4, 12))
 
-        self.creds = ttk.Frame(root)
+        self.creds = ctk.CTkFrame(outer, corner_radius=10)
         self.creds.pack(fill="x")
 
         load_env(str(ENV_PATH))
@@ -83,54 +106,59 @@ class LoginApp:
         self.api_hash_var = tk.StringVar(value=env("API_HASH"))
         self.phone_var = tk.StringVar(value=env("PHONE"))
 
-        self._field(self.creds, "API ID", self.api_id_var)
+        self._field(self.creds, "API ID", self.api_id_var, top_pad=12)
         self._field(self.creds, "API hash", self.api_hash_var)
         self._field(self.creds, "Nomor HP", self.phone_var, hint="contoh +6281234567890")
 
-        self.login_btn = ttk.Button(self.creds, text="Kirim kode", command=self.start_login)
-        self.login_btn.pack(anchor="w", pady=(12, 0))
+        self.login_btn = ctk.CTkButton(self.creds, text="Kirim kode", command=self.start_login)
+        self.login_btn.pack(anchor="w", padx=14, pady=(10, 14))
         root.bind("<Return>", self._on_enter)
 
-        self.code_frame = ttk.Frame(root)
+        self.code_frame = ctk.CTkFrame(outer, corner_radius=10)
         self.code_var = tk.StringVar()
-        self._field(self.code_frame, "Kode Telegram", self.code_var)
-        self.code_btn = ttk.Button(self.code_frame, text="Verifikasi", command=self.submit_code)
-        self.code_btn.pack(anchor="w", pady=(12, 0))
+        self._field(self.code_frame, "Kode Telegram", self.code_var, top_pad=12)
+        self.code_btn = ctk.CTkButton(self.code_frame, text="Verifikasi", command=self.submit_code)
+        self.code_btn.pack(anchor="w", padx=14, pady=(10, 14))
 
-        self.pass_frame = ttk.Frame(root)
+        self.pass_frame = ctk.CTkFrame(outer, corner_radius=10)
         self.pass_var = tk.StringVar()
-        self._field(self.pass_frame, "Password 2FA", self.pass_var, show="*")
-        self.pass_btn = ttk.Button(self.pass_frame, text="Masuk", command=self.submit_password)
-        self.pass_btn.pack(anchor="w", pady=(12, 0))
+        self._field(self.pass_frame, "Password 2FA", self.pass_var, show="*", top_pad=12)
+        self.pass_btn = ctk.CTkButton(self.pass_frame, text="Masuk", command=self.submit_password)
+        self.pass_btn.pack(anchor="w", padx=14, pady=(10, 14))
 
-        self.done_frame = ttk.Frame(root)
-        self.done_label = tk.Label(self.done_frame, justify="left", wraplength=440, fg="#0a5")
-        self.done_label.pack(anchor="w")
-        ttk.Button(self.done_frame, text="Mulai auto-reply", command=self.start_bot).pack(
-            anchor="w", pady=(12, 0)
+        self.done_frame = ctk.CTkFrame(outer, corner_radius=10)
+        self.done_label = ctk.CTkLabel(
+            self.done_frame, justify="left", wraplength=430, text_color="#3fb950", font=("Segoe UI", 13)
         )
+        self.done_label.pack(anchor="w", padx=14, pady=(14, 8))
+        ctk.CTkButton(
+            self.done_frame, text="Buka Auto Reply", fg_color="#1a7f37", hover_color="#136129",
+            command=self.start_bot,
+        ).pack(anchor="w", padx=14, pady=(4, 14))
 
         self.root.after(200, self.pump_events)
 
-    def _field(self, parent, label: str, var: tk.StringVar, show: str = "", hint: str = "") -> None:
-        row = ttk.Frame(parent)
-        row.pack(fill="x", pady=4)
-        ttk.Label(row, text=label, width=13).pack(side="left")
-        entry = ttk.Entry(row, textvariable=var, show=show, width=36)
+    def _field(self, parent, label: str, var: tk.StringVar, show: str = "", hint: str = "", top_pad: int = 4) -> None:
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(top_pad, 4))
+        ctk.CTkLabel(row, text=label, width=105, anchor="w").pack(side="left")
+        entry = ctk.CTkEntry(row, textvariable=var, show=show)
         entry.pack(side="left", fill="x", expand=True)
         if hint:
-            ttk.Label(parent, text=hint, foreground="#777").pack(anchor="w", padx=(105, 0))
+            ctk.CTkLabel(
+                parent, text=hint, text_color=("gray40", "gray65"), font=("Segoe UI", 11)
+            ).pack(anchor="w", padx=(119, 14))
 
     def _busy(self, busy: bool) -> None:
         state = "disabled" if busy else "normal"
         self.login_btn.configure(state=state)
 
     def _on_enter(self, _event=None) -> None:
-        if self.stage == "creds" and str(self.login_btn["state"]) != "disabled":
+        if self.stage == "creds" and str(self.login_btn.cget("state")) != "disabled":
             self.start_login()
-        elif self.stage == "code" and str(self.code_btn["state"]) != "disabled":
+        elif self.stage == "code" and str(self.code_btn.cget("state")) != "disabled":
             self.submit_code()
-        elif self.stage == "pass" and str(self.pass_btn["state"]) != "disabled":
+        elif self.stage == "pass" and str(self.pass_btn.cget("state")) != "disabled":
             self.submit_password()
         elif self.stage == "done":
             self.start_bot()
@@ -144,7 +172,9 @@ class LoginApp:
             self.status.set("API ID harus angka (5-10 digit).")
             return
         if not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
-            self.status.set(f"API hash harus 32 karakter (sekarang {len(api_hash)}). Salin ulang dari my.telegram.org.")
+            self.status.set(
+                f"API hash harus 32 karakter (sekarang {len(api_hash)}). Salin ulang dari my.telegram.org."
+            )
             return
         if not re.fullmatch(r"\+?\d{8,15}", phone):
             self.status.set("Nomor HP tidak valid. Contoh: +6281234567890")
@@ -298,7 +328,9 @@ class LoginApp:
                     self.code_frame.pack_forget()
                     self.pass_frame.pack_forget()
                     self.creds.pack_forget()
-                    self.done_label.configure(text=f"Login berhasil.\n{payload}\n\nSesi tersimpan, tidak perlu login lagi.")
+                    self.done_label.configure(
+                        text=f"Login berhasil.\n{payload}\n\nSesi tersimpan, tidak perlu login lagi."
+                    )
                     self.done_frame.pack(fill="x")
                     self.status.set("Selesai.")
                 elif kind == "error":
@@ -317,9 +349,9 @@ class LoginApp:
 
     def _focus_entry(self, container) -> None:
         for child in container.winfo_children():
-            if isinstance(child, ttk.Frame):
+            if isinstance(child, ctk.CTkFrame):
                 for sub in child.winfo_children():
-                    if isinstance(sub, ttk.Entry):
+                    if isinstance(sub, ctk.CTkEntry):
                         sub.focus_set()
                         return
 
@@ -333,7 +365,7 @@ class LoginApp:
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
+    root = ctk.CTk()
     try:
         root.attributes("-topmost", True)
         root.after(1500, lambda: root.attributes("-topmost", False))

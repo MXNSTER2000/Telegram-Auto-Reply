@@ -6,6 +6,8 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+import customtkinter as ctk
+
 import autoreply
 import engine
 from dialogs import (
@@ -21,6 +23,7 @@ from dialogs import (
     read_config,
     read_env,
     save_fields,
+    style_treeview,
     write_config,
     write_env_value,
 )
@@ -45,6 +48,13 @@ RULE_TYPE_HINTS = {
 }
 
 LOG_FILTERS = ["Semua", "Chat (Masuk/Keluar)", "AI", "Error/Peringatan"]
+THEMES = ["System", "Dark", "Light"]
+NAV_PAGES = [
+    ("dash", "Dasbor & Log"),
+    ("rules", "Aturan Balasan"),
+    ("ai", "Kelola AI & Pre-Prompt"),
+    ("settings", "Pengaturan Bot"),
+]
 
 
 def flags_to_mode(use_premade: bool, use_ai: bool) -> str | None:
@@ -159,10 +169,11 @@ def simulate_rule(cfg: dict, text: str, in_group: bool = False) -> str:
 
 
 class App:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: ctk.CTk) -> None:
         self.root = root
         self.cfg = read_config()
         self.index: int | None = None
+        self.active_page = "dash"
         self._log_cache = ""
         self._log_filter_cache = ""
         self._starting = False
@@ -172,11 +183,18 @@ class App:
         self.bot_proc: subprocess.Popen | None = None
         self.login_proc: subprocess.Popen | None = None
 
+        theme = str(self.cfg.get("ui_theme") or "System")
+        if theme not in THEMES:
+            theme = "System"
+        ctk.set_appearance_mode(theme)
+        ctk.set_default_color_theme("blue")
+
         root.title("Telegram Auto Reply")
-        root.geometry("1040x730")
-        root.minsize(880, 620)
+        root.geometry("1120x740")
+        root.minsize(920, 640)
         root.bind("<Control-s>", self._on_ctrl_s)
 
+        self.v_theme = tk.StringVar(value=theme)
         self.build()
         self.load_settings()
         self.fill_rules()
@@ -185,32 +203,13 @@ class App:
         self.tail_log()
 
     def build(self) -> None:
-        outer = ttk.Frame(self.root, padding=10)
-        outer.pack(fill="both", expand=True)
-
-        # Persistent Header Bar
-        hdr = ttk.Frame(outer)
-        hdr.pack(fill="x", pady=(0, 8))
-        ttk.Label(hdr, text="Status:", font=("Segoe UI", 10)).pack(side="left")
-        self.status = tk.StringVar(value="Memeriksa...")
-        self.status_label = ttk.Label(hdr, textvariable=self.status, font=("Segoe UI", 10, "bold"))
-        self.status_label.pack(side="left", padx=(6, 14))
-        self.btn_start = ttk.Button(hdr, text="Mulai", command=self.start_bot)
-        self.btn_start.pack(side="left")
-        self.btn_stop = ttk.Button(hdr, text="Berhenti", command=self.stop_bot)
-        self.btn_stop.pack(side="left", padx=(6, 16))
-
-        self.v_hdr_summary = tk.StringVar(value="")
-        ttk.Label(hdr, textvariable=self.v_hdr_summary, foreground="#555555").pack(side="left")
-
-        self.btn_account = ttk.Button(hdr, text="Kelola Akun...", command=self.open_account)
-        self.btn_account.pack(side="right")
-        self.v_account = tk.StringVar(value="")
-        self.lbl_account = ttk.Label(hdr, textvariable=self.v_account, font=("Segoe UI", 9, "bold"))
-        self.lbl_account.pack(side="right", padx=(0, 10))
-        ttk.Label(hdr, text="Akun:", font=("Segoe UI", 9)).pack(side="right", padx=(0, 4))
+        self.root.grid_columnconfigure(1, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
 
         # Shared Tk variables
+        self.status = tk.StringVar(value="Memeriksa...")
+        self.v_account = tk.StringVar(value="")
+        self.v_hdr_summary = tk.StringVar(value="")
         self.v_cooldown = tk.StringVar()
         self.v_dmin = tk.StringVar()
         self.v_dmax = tk.StringVar()
@@ -224,108 +223,243 @@ class App:
         self.v_llm_info = tk.StringVar(value="")
         self.v_primary_ai = tk.StringVar(value="")
 
-        self.notebook = ttk.Notebook(outer)
-        self.notebook.pack(fill="both", expand=True)
+        # Left Sidebar
+        sidebar = ctk.CTkFrame(self.root, width=240, corner_radius=0)
+        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid_propagate(False)
+        sidebar.grid_columnconfigure(0, weight=1)
+        sidebar.grid_rowconfigure(4, weight=1)
 
-        self.tab_dash = ttk.Frame(self.notebook, padding=10)
-        self.tab_rules = ttk.Frame(self.notebook, padding=10)
-        self.tab_ai = ttk.Frame(self.notebook, padding=6)
-        self.tab_settings = ttk.Frame(self.notebook, padding=10)
+        brand = ctk.CTkFrame(sidebar, fg_color="transparent")
+        brand.grid(row=0, column=0, sticky="ew", padx=16, pady=(18, 12))
+        ctk.CTkLabel(
+            brand, text="Telegram Auto Reply", font=("Segoe UI", 17, "bold"), anchor="w"
+        ).pack(anchor="w")
+        ctk.CTkLabel(
+            brand, text="Userbot & AI Assistant", font=("Segoe UI", 11),
+            text_color=("gray40", "gray65"), anchor="w"
+        ).pack(anchor="w")
 
-        self.notebook.add(self.tab_dash, text="Dasbor & Log")
-        self.notebook.add(self.tab_rules, text="Aturan Balasan")
-        self.notebook.add(self.tab_ai, text="Kelola AI & Pre-Prompt")
-        self.notebook.add(self.tab_settings, text="Pengaturan Bot")
+        # Status & Control Card
+        bot_card = ctk.CTkFrame(sidebar, corner_radius=10)
+        bot_card.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 14))
+        st_row = ctk.CTkFrame(bot_card, fg_color="transparent")
+        st_row.pack(fill="x", padx=12, pady=(10, 8))
+        ctk.CTkLabel(st_row, text="Status:", font=("Segoe UI", 12)).pack(side="left")
+        self.status_label = ctk.CTkLabel(
+            st_row, textvariable=self.status, font=("Segoe UI", 12, "bold")
+        )
+        self.status_label.pack(side="left", padx=(6, 0))
 
-        self._build_dash_tab()
-        self._build_rules_tab()
-        self._build_ai_tab()
-        self._build_settings_tab()
+        btn_row = ctk.CTkFrame(bot_card, fg_color="transparent")
+        btn_row.pack(fill="x", padx=12, pady=(0, 10))
+        btn_row.columnconfigure((0, 1), weight=1)
+        self.btn_start = ctk.CTkButton(
+            btn_row, text="Mulai", width=88, height=32, fg_color="#1a7f37", hover_color="#136129",
+            command=self.start_bot,
+        )
+        self.btn_start.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.btn_stop = ctk.CTkButton(
+            btn_row, text="Berhenti", width=88, height=32, fg_color="#a12622", hover_color="#7d1c19",
+            command=self.stop_bot,
+        )
+        self.btn_stop.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
-    def _build_dash_tab(self) -> None:
-        tab = self.tab_dash
+        # Navigation Buttons
+        nav_wrap = ctk.CTkFrame(sidebar, fg_color="transparent")
+        nav_wrap.grid(row=2, column=0, sticky="ew", padx=14)
+        self.nav_buttons: dict[str, ctk.CTkButton] = {}
+        for key, label in NAV_PAGES:
+            btn = ctk.CTkButton(
+                nav_wrap,
+                text=label,
+                height=36,
+                corner_radius=8,
+                anchor="w",
+                font=("Segoe UI", 13),
+                command=lambda k=key: self.select_page(k),
+            )
+            btn.pack(fill="x", pady=3)
+            self.nav_buttons[key] = btn
 
-        quick = ttk.LabelFrame(tab, text="Kontrol Cepat (otomatis tersimpan)", padding=10)
+        # Bottom Account + Theme section
+        acc_card = ctk.CTkFrame(sidebar, corner_radius=10)
+        acc_card.grid(row=5, column=0, sticky="ew", padx=14, pady=(8, 10))
+        ctk.CTkLabel(
+            acc_card, text="Akun Telegram", font=("Segoe UI", 11), text_color=("gray40", "gray65")
+        ).pack(anchor="w", padx=12, pady=(8, 0))
+        self.lbl_account = ctk.CTkLabel(
+            acc_card, textvariable=self.v_account, font=("Segoe UI", 12, "bold"),
+            wraplength=185, justify="left"
+        )
+        self.lbl_account.pack(anchor="w", padx=12, pady=(2, 8))
+        self.btn_account = ctk.CTkButton(
+            acc_card, text="Kelola Akun...", width=180, height=30, fg_color="gray40", command=self.open_account
+        )
+        self.btn_account.pack(fill="x", padx=12, pady=(0, 10))
+
+        theme_row = ctk.CTkFrame(sidebar, fg_color="transparent")
+        theme_row.grid(row=6, column=0, sticky="ew", padx=14, pady=(0, 14))
+        ctk.CTkLabel(theme_row, text="Tema:", font=("Segoe UI", 12)).pack(side="left")
+        ctk.CTkOptionMenu(
+            theme_row, variable=self.v_theme, values=THEMES, width=115, command=self._on_theme_change
+        ).pack(side="right")
+
+        # Main Area
+        main_area = ctk.CTkFrame(self.root, fg_color="transparent")
+        main_area.grid(row=0, column=1, sticky="nsew", padx=14, pady=12)
+        main_area.grid_rowconfigure(1, weight=1)
+        main_area.grid_columnconfigure(0, weight=1)
+
+        top_strip = ctk.CTkFrame(main_area, height=38, corner_radius=8)
+        top_strip.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        self.v_page_title = tk.StringVar(value="Dasbor & Log")
+        ctk.CTkLabel(
+            top_strip, textvariable=self.v_page_title, font=("Segoe UI", 15, "bold")
+        ).pack(side="left", padx=14, pady=6)
+        ctk.CTkLabel(
+            top_strip, textvariable=self.v_hdr_summary, text_color=("gray35", "gray70"), font=("Segoe UI", 12)
+        ).pack(side="right", padx=14, pady=6)
+
+        self.page_host = ctk.CTkFrame(main_area, fg_color="transparent")
+        self.page_host.grid(row=1, column=0, sticky="nsew")
+        self.page_host.grid_rowconfigure(0, weight=1)
+        self.page_host.grid_columnconfigure(0, weight=1)
+
+        self.pages = {
+            "dash": ctk.CTkFrame(self.page_host, fg_color="transparent"),
+            "rules": ctk.CTkFrame(self.page_host, fg_color="transparent"),
+            "ai": ctk.CTkFrame(self.page_host, fg_color="transparent"),
+            "settings": ctk.CTkFrame(self.page_host, fg_color="transparent"),
+        }
+        for frame in self.pages.values():
+            frame.grid(row=0, column=0, sticky="nsew")
+
+        self._build_dash_page(self.pages["dash"])
+        self._build_rules_page(self.pages["rules"])
+        self._build_ai_page(self.pages["ai"])
+        self._build_settings_page(self.pages["settings"])
+        self.select_page("dash")
+
+    def select_page(self, key: str) -> None:
+        if key not in self.pages:
+            return
+        self.active_page = key
+        self.pages[key].tkraise()
+        title = dict(NAV_PAGES).get(key, key)
+        self.v_page_title.set(title)
+        for k, btn in self.nav_buttons.items():
+            if k == key:
+                btn.configure(fg_color=("#1f6feb", "#1f6feb"), text_color="#ffffff")
+            else:
+                btn.configure(
+                    fg_color="transparent",
+                    text_color=("gray15", "gray90"),
+                    hover_color=("gray82", "gray26"),
+                )
+
+    def _on_theme_change(self, theme: str) -> None:
+        ctk.set_appearance_mode(theme)
+        style_treeview(self.root)
+        self._configure_log_tags()
+        self.cfg["ui_theme"] = theme
+        save_fields(self.cfg, "ui_theme")
+
+    def _configure_log_tags(self) -> None:
+        dark = ctk.get_appearance_mode() == "Dark"
+        self.log.tag_config("log_in", foreground="#58a6ff" if dark else "#0969da")
+        self.log.tag_config("log_rule", foreground="#8b949e" if dark else "#57606a")
+        self.log.tag_config("log_ai", foreground="#bc8cff" if dark else "#8250df")
+        self.log.tag_config("log_out", foreground="#3fb950" if dark else "#1a7f37")
+        self.log.tag_config("log_warn", foreground="#d29922" if dark else "#9a6700")
+        self.log.tag_config("log_err", foreground="#f85149" if dark else "#cf222e")
+
+    def _build_dash_page(self, tab: ctk.CTkFrame) -> None:
+        quick = ctk.CTkFrame(tab, corner_radius=10)
         quick.pack(fill="x")
 
-        r1 = ttk.Frame(quick)
-        r1.pack(fill="x")
-        ttk.Label(r1, text="Mode aktif:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(0, 10))
-        ttk.Checkbutton(
+        r1 = ctk.CTkFrame(quick, fg_color="transparent")
+        r1.pack(fill="x", padx=14, pady=(12, 6))
+        ctk.CTkLabel(r1, text="Mode cepat:", font=("Segoe UI", 12, "bold")).pack(side="left", padx=(0, 12))
+        ctk.CTkSwitch(
             r1, text="Balasan Premade (aturan)", variable=self.v_premade, command=self._quick_save_mode
-        ).pack(side="left", padx=(0, 14))
-        ttk.Checkbutton(
+        ).pack(side="left", padx=(0, 16))
+        ctk.CTkSwitch(
             r1, text="Balasan AI (LLM)", variable=self.v_ai, command=self._quick_save_mode
         ).pack(side="left", padx=(0, 14))
-        self.lbl_mode_hint = ttk.Label(r1, textvariable=self.v_mode_hint, foreground="#555555")
+        self.lbl_mode_hint = ctk.CTkLabel(r1, textvariable=self.v_mode_hint)
         self.lbl_mode_hint.pack(side="left")
 
-        r2 = ttk.Frame(quick)
-        r2.pack(fill="x", pady=(8, 0))
-        ttk.Label(r2, text="Sumber AI Utama (#1):").pack(side="left")
-        self.cmb_primary_ai = ttk.Combobox(
-            r2, textvariable=self.v_primary_ai, state="readonly", width=36
+        r2 = ctk.CTkFrame(quick, fg_color="transparent")
+        r2.pack(fill="x", padx=14, pady=(4, 12))
+        ctk.CTkLabel(r2, text="Sumber AI Utama (#1):").pack(side="left")
+        self.cmb_primary_ai = ctk.CTkOptionMenu(
+            r2, variable=self.v_primary_ai, values=["-"], width=270, command=self._quick_select_primary_ai
         )
-        self.cmb_primary_ai.pack(side="left", padx=(6, 12))
-        self.cmb_primary_ai.bind("<<ComboboxSelected>>", self._quick_select_primary_ai)
-        ttk.Button(r2, text="Kelola AI & Pre-Prompt →", command=lambda: self.notebook.select(2)).pack(
-            side="left"
+        self.cmb_primary_ai.pack(side="left", padx=(8, 10))
+        ctk.CTkButton(
+            r2, text="Kelola AI & Pre-Prompt →", width=180, fg_color="gray40",
+            command=lambda: self.select_page("ai"),
+        ).pack(side="left")
+        ctk.CTkButton(r2, text="Cek Sistem", width=100, fg_color="gray40", command=self.open_check).pack(
+            side="right"
         )
-        ttk.Button(r2, text="Cek Sistem", command=self.open_check).pack(side="right")
 
-        logf = ttk.LabelFrame(tab, text="Log Aktivitas (Input / Aturan / AI / Output)", padding=8)
+        logf = ctk.CTkFrame(tab, corner_radius=10)
         logf.pack(fill="both", expand=True, pady=(10, 0))
 
-        log_bar = ttk.Frame(logf)
-        log_bar.pack(fill="x", pady=(0, 6))
-        ttk.Label(log_bar, text="Filter:").pack(side="left")
-        self.v_log_filter = tk.StringVar(value="Semua")
-        fbox = ttk.Combobox(
-            log_bar, textvariable=self.v_log_filter, values=LOG_FILTERS, state="readonly", width=22
+        log_bar = ctk.CTkFrame(logf, fg_color="transparent")
+        log_bar.pack(fill="x", padx=12, pady=(10, 6))
+        ctk.CTkLabel(log_bar, text="Log Aktivitas", font=("Segoe UI", 13, "bold")).pack(side="left")
+        ctk.CTkLabel(log_bar, text="Filter:", text_color=("gray35", "gray70")).pack(
+            side="left", padx=(16, 6)
         )
-        fbox.pack(side="left", padx=(6, 16))
-        fbox.bind("<<ComboboxSelected>>", lambda _e: self.tail_log(force=True))
+        self.v_log_filter = tk.StringVar(value="Semua")
+        ctk.CTkOptionMenu(
+            log_bar,
+            variable=self.v_log_filter,
+            values=LOG_FILTERS,
+            width=175,
+            command=lambda _v: self.tail_log(force=True),
+        ).pack(side="left", padx=(0, 14))
         self.v_autoscroll = tk.BooleanVar(value=True)
-        ttk.Checkbutton(log_bar, text="Auto-scroll", variable=self.v_autoscroll).pack(side="left")
-        ttk.Button(log_bar, text="Kosongkan log", command=self.clear_log).pack(side="right")
+        ctk.CTkSwitch(log_bar, text="Auto-scroll", variable=self.v_autoscroll).pack(side="left")
+        ctk.CTkButton(
+            log_bar, text="Kosongkan log", width=110, fg_color="gray40", command=self.clear_log
+        ).pack(side="right")
 
-        log_body = ttk.Frame(logf)
-        log_body.pack(fill="both", expand=True)
-        self.log = tk.Text(log_body, wrap="none", state="disabled", font=("Consolas", 9))
-        sb = ttk.Scrollbar(log_body, orient="vertical", command=self.log.yview)
-        sbx = ttk.Scrollbar(log_body, orient="horizontal", command=self.log.xview)
-        self.log.configure(yscrollcommand=sb.set, xscrollcommand=sbx.set)
-        self.log.grid(row=0, column=0, sticky="nsew")
-        sb.grid(row=0, column=1, sticky="ns")
-        sbx.grid(row=1, column=0, sticky="ew")
-        log_body.columnconfigure(0, weight=1)
-        log_body.rowconfigure(0, weight=1)
+        self.log = ctk.CTkTextbox(
+            logf, wrap="none", state="disabled", font=("Consolas", 12), corner_radius=8
+        )
+        self.log.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        self._configure_log_tags()
 
-        self.log.tag_configure("log_in", foreground="#0969da")
-        self.log.tag_configure("log_rule", foreground="#57606a")
-        self.log.tag_configure("log_ai", foreground="#8250df")
-        self.log.tag_configure("log_out", foreground="#1a7f37")
-        self.log.tag_configure("log_warn", foreground="#9a6700")
-        self.log.tag_configure("log_err", foreground="#cf222e")
+    def _build_rules_page(self, tab: ctk.CTkFrame) -> None:
+        tab.grid_columnconfigure(0, weight=2)
+        tab.grid_columnconfigure(1, weight=3)
+        tab.grid_rowconfigure(0, weight=1)
 
-    def _build_rules_tab(self) -> None:
-        paned = ttk.PanedWindow(self.tab_rules, orient="horizontal")
-        paned.pack(fill="both", expand=True)
+        left = ctk.CTkFrame(tab, corner_radius=10)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        right = ctk.CTkFrame(tab, corner_radius=10)
+        right.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
 
-        left = ttk.LabelFrame(paned, text="Daftar Aturan (urutan prioritas atas → bawah)", padding=8)
-        right = ttk.LabelFrame(paned, text="Editor Aturan", padding=8)
-        paned.add(left, weight=2)
-        paned.add(right, weight=3)
+        ctk.CTkLabel(
+            left, text="Daftar Aturan (atas → bawah)", font=("Segoe UI", 13, "bold")
+        ).pack(anchor="w", padx=12, pady=(10, 6))
 
-        tree_wrap = ttk.Frame(left)
-        tree_wrap.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(tree_wrap, columns=("name", "type", "status"), show="headings", height=12)
+        tree_wrap = ctk.CTkFrame(left, fg_color="transparent")
+        tree_wrap.pack(fill="both", expand=True, padx=10)
+        style_treeview(tree_wrap)
+        self.tree = ttk.Treeview(
+            tree_wrap, columns=("name", "type", "status"), show="headings", height=12, style="Modern.Treeview"
+        )
         self.tree.heading("name", text="Nama aturan")
         self.tree.heading("type", text="Tipe")
         self.tree.heading("status", text="Status")
-        self.tree.column("name", width=150, anchor="w")
-        self.tree.column("type", width=80, anchor="w")
-        self.tree.column("status", width=80, anchor="center")
+        self.tree.column("name", width=140, anchor="w")
+        self.tree.column("type", width=75, anchor="w")
+        self.tree.column("status", width=75, anchor="center")
         sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -333,178 +467,215 @@ class App:
         self.tree.bind("<<TreeviewSelect>>", self.on_select)
         self.tree.bind("<Double-1>", lambda _e: self.toggle_selected_rule())
 
-        rbar = ttk.Frame(left)
-        rbar.pack(fill="x", pady=(8, 0))
-        ttk.Button(rbar, text="+ Tambah", command=self.add_rule).pack(side="left")
-        ttk.Button(rbar, text="Duplikat", command=self.duplicate_rule).pack(side="left", padx=4)
-        ttk.Button(rbar, text="Hapus", command=self.remove_rule).pack(side="left")
-        ttk.Button(rbar, text="Naik", command=lambda: self.move_rule(-1)).pack(side="right")
-        ttk.Button(rbar, text="Turun", command=lambda: self.move_rule(1)).pack(side="right", padx=(0, 4))
+        rbar = ctk.CTkFrame(left, fg_color="transparent")
+        rbar.pack(fill="x", padx=10, pady=10)
+        ctk.CTkButton(rbar, text="+ Tambah", width=78, command=self.add_rule).pack(side="left")
+        ctk.CTkButton(rbar, text="Duplikat", width=72, fg_color="gray40", command=self.duplicate_rule).pack(
+            side="left", padx=4
+        )
+        ctk.CTkButton(
+            rbar, text="Hapus", width=65, fg_color="#a12622", hover_color="#7d1c19", command=self.remove_rule
+        ).pack(side="left")
+        ctk.CTkButton(rbar, text="▼", width=30, fg_color="gray40", command=lambda: self.move_rule(1)).pack(
+            side="right"
+        )
+        ctk.CTkButton(rbar, text="▲", width=30, fg_color="gray40", command=lambda: self.move_rule(-1)).pack(
+            side="right", padx=(0, 4)
+        )
 
+        # Right pane: Editor + Simulator
         right.columnconfigure(1, weight=1)
-        right.rowconfigure(4, weight=1)
+        right.rowconfigure(5, weight=1)
+        ctk.CTkLabel(right, text="Editor Aturan", font=("Segoe UI", 13, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(10, 6)
+        )
 
-        row_top = ttk.Frame(right)
-        row_top.grid(row=0, column=0, columnspan=2, sticky="ew")
+        row_top = ctk.CTkFrame(right, fg_color="transparent")
+        row_top.grid(row=1, column=0, columnspan=2, sticky="ew", padx=12)
         row_top.columnconfigure(2, weight=1)
         self.v_enabled = tk.BooleanVar()
-        ttk.Checkbutton(
-            row_top, text="Aktif", variable=self.v_enabled, command=self._mark_rule_dirty
+        ctk.CTkSwitch(
+            row_top, text="Aktif", variable=self.v_enabled, width=70, command=self._mark_rule_dirty
         ).grid(row=0, column=0, sticky="w")
-        ttk.Label(row_top, text="Nama:").grid(row=0, column=1, sticky="w", padx=(10, 4))
+        ctk.CTkLabel(row_top, text="Nama:").grid(row=0, column=1, sticky="w", padx=(10, 4))
         self.v_rule_name = tk.StringVar()
-        ttk.Entry(row_top, textvariable=self.v_rule_name, width=20).grid(row=0, column=2, sticky="ew")
-        ttk.Label(row_top, text="Tipe:").grid(row=0, column=3, sticky="w", padx=(10, 4))
+        ctk.CTkEntry(row_top, textvariable=self.v_rule_name).grid(row=0, column=2, sticky="ew")
+        ctk.CTkLabel(row_top, text="Tipe:").grid(row=0, column=3, sticky="w", padx=(10, 4))
         self.v_type = tk.StringVar()
-        type_box = ttk.Combobox(row_top, textvariable=self.v_type, values=RULE_TYPES, state="readonly", width=11)
-        type_box.grid(row=0, column=4, sticky="w")
-        type_box.bind("<<ComboboxSelected>>", lambda _e: (self._refresh_rule_labels(), self._mark_rule_dirty()))
+        ctk.CTkOptionMenu(
+            row_top,
+            variable=self.v_type,
+            values=RULE_TYPES,
+            width=110,
+            command=lambda _v: (self._refresh_rule_labels(), self._mark_rule_dirty()),
+        ).grid(row=0, column=4, sticky="w")
 
         self.v_type_hint = tk.StringVar(value="")
-        ttk.Label(right, textvariable=self.v_type_hint, foreground="#555555", wraplength=480).grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(6, 0)
-        )
+        ctk.CTkLabel(
+            right, textvariable=self.v_type_hint, text_color=("gray35", "gray70"), wraplength=490, justify="left"
+        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=12, pady=(6, 0))
 
         self.v_pattern_lbl = tk.StringVar(value="Kata kunci (pisah koma):")
-        ttk.Label(right, textvariable=self.v_pattern_lbl).grid(row=2, column=0, sticky="w", pady=(8, 0))
+        ctk.CTkLabel(right, textvariable=self.v_pattern_lbl).grid(
+            row=3, column=0, sticky="w", padx=(12, 0), pady=(8, 0)
+        )
         self.v_pattern = tk.StringVar()
-        self.ent_pattern = ttk.Entry(right, textvariable=self.v_pattern)
-        self.ent_pattern.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        self.ent_pattern = ctk.CTkEntry(right, textvariable=self.v_pattern)
+        self.ent_pattern.grid(row=3, column=1, sticky="ew", padx=(8, 12), pady=(8, 0))
 
-        ttk.Label(right, text="Instruksi AI khusus:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ctk.CTkLabel(right, text="Instruksi AI khusus:").grid(
+            row=4, column=0, sticky="w", padx=(12, 0), pady=(8, 0)
+        )
         self.v_rule_prompt = tk.StringVar()
-        self.ent_rule_prompt = ttk.Entry(right, textvariable=self.v_rule_prompt)
-        self.ent_rule_prompt.grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        self.ent_rule_prompt = ctk.CTkEntry(right, textvariable=self.v_rule_prompt)
+        self.ent_rule_prompt.grid(row=4, column=1, sticky="ew", padx=(8, 12), pady=(8, 0))
 
         self.v_reply_lbl = tk.StringVar(value="Balasan:")
-        ttk.Label(right, textvariable=self.v_reply_lbl).grid(row=4, column=0, sticky="nw", pady=(8, 0))
-        self.txt_reply = tk.Text(right, height=5, wrap="word", font=("Segoe UI", 9))
-        self.txt_reply.grid(row=4, column=1, sticky="nsew", padx=(8, 0), pady=(8, 0))
+        ctk.CTkLabel(right, textvariable=self.v_reply_lbl).grid(
+            row=5, column=0, sticky="nw", padx=(12, 0), pady=(8, 0)
+        )
+        self.txt_reply = ctk.CTkTextbox(right, height=110, wrap="word", font=("Segoe UI", 12))
+        self.txt_reply.grid(row=5, column=1, sticky="nsew", padx=(8, 12), pady=(8, 0))
 
-        save_row = ttk.Frame(right)
-        save_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Button(save_row, text="Simpan Aturan (Ctrl+S)", command=self.save_rule).pack(side="left")
+        save_row = ctk.CTkFrame(right, fg_color="transparent")
+        save_row.grid(row=6, column=0, columnspan=2, sticky="ew", padx=12, pady=(8, 0))
+        ctk.CTkButton(save_row, text="Simpan Aturan (Ctrl+S)", command=self.save_rule).pack(side="left")
         self.v_rule_dirty = tk.StringVar(value="")
-        self.lbl_rule_dirty = ttk.Label(save_row, textvariable=self.v_rule_dirty, foreground="#9a6700")
+        self.lbl_rule_dirty = ctk.CTkLabel(save_row, textvariable=self.v_rule_dirty, text_color="#d29922")
         self.lbl_rule_dirty.pack(side="left", padx=(10, 0))
 
-        sim = ttk.LabelFrame(right, text="Uji Aturan Cepat", padding=8)
-        sim.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        sim = ctk.CTkFrame(right, corner_radius=8)
+        sim.grid(row=7, column=0, columnspan=2, sticky="ew", padx=12, pady=10)
         sim.columnconfigure(1, weight=1)
-        ttk.Label(sim, text="Pesan contoh:").grid(row=0, column=0, sticky="w")
-        self.v_sim_input = tk.StringVar(value="halo kak, ongkir berapa?")
-        ttk.Entry(sim, textvariable=self.v_sim_input).grid(row=0, column=1, sticky="ew", padx=(6, 6))
-        ttk.Button(sim, text="Uji", command=self.run_rule_sim).grid(row=0, column=2)
-        self.v_sim_result = tk.StringVar(value="Ketik contoh pesan lalu klik Uji untuk melihat aturan mana yang kena.")
-        ttk.Label(sim, textvariable=self.v_sim_result, foreground="#444444", wraplength=480).grid(
-            row=1, column=0, columnspan=3, sticky="w", pady=(6, 0)
+        ctk.CTkLabel(sim, text="Uji Aturan:", font=("Segoe UI", 12, "bold")).grid(
+            row=0, column=0, sticky="w", padx=(10, 0), pady=(8, 0)
         )
+        self.v_sim_input = tk.StringVar(value="halo kak, ongkir berapa?")
+        ctk.CTkEntry(sim, textvariable=self.v_sim_input).grid(
+            row=0, column=1, sticky="ew", padx=8, pady=(8, 0)
+        )
+        ctk.CTkButton(sim, text="Uji", width=70, command=self.run_rule_sim).grid(
+            row=0, column=2, padx=(0, 10), pady=(8, 0)
+        )
+        self.v_sim_result = tk.StringVar(
+            value="Ketik contoh pesan lalu klik Uji untuk melihat aturan mana yang kena."
+        )
+        ctk.CTkLabel(
+            sim, textvariable=self.v_sim_result, text_color=("gray30", "gray75"), wraplength=470, justify="left"
+        ).grid(row=1, column=0, columnspan=3, sticky="w", padx=10, pady=(6, 8))
 
         self.txt_reply.bind("<KeyRelease>", lambda _e: self._mark_rule_dirty())
         for var in (self.v_rule_name, self.v_pattern, self.v_rule_prompt):
             var.trace_add("write", lambda *_: self._mark_rule_dirty())
 
-    def _build_ai_tab(self) -> None:
-        paned = ttk.PanedWindow(self.tab_ai, orient="horizontal")
-        paned.pack(fill="both", expand=True)
-
-        left = ttk.LabelFrame(paned, text="Sumber AI & Urutan Fallback", padding=4)
-        right = ttk.LabelFrame(paned, text="Pre-Prompt, Info Usaha & Parameter", padding=4)
-        paned.add(left, weight=1)
-        paned.add(right, weight=1)
+    def _build_ai_page(self, tab: ctk.CTkFrame) -> None:
+        self.ai_tabs = ctk.CTkTabview(tab)
+        self.ai_tabs.pack(fill="both", expand=True)
+        t_sources = self.ai_tabs.add("1. Sumber AI & Urutan Fallback")
+        t_prompt = self.ai_tabs.add("2. Pre-Prompt, Info Usaha & Live Test")
 
         self.ai_sources_panel = AISourcesPanel(
-            left, self, prompt_panel_getter=lambda: self.ai_prompt_panel
+            t_sources, self, prompt_panel_getter=lambda: self.ai_prompt_panel
         )
-        self.ai_sources_panel.pack(fill="both", expand=True)
+        self.ai_sources_panel.pack(fill="both", expand=True, padx=6, pady=6)
 
         self.ai_prompt_panel = AIPromptPanel(
-            right, self, sources_panel_getter=lambda: self.ai_sources_panel
+            t_prompt, self, sources_panel_getter=lambda: self.ai_sources_panel
         )
-        self.ai_prompt_panel.pack(fill="both", expand=True)
+        self.ai_prompt_panel.pack(fill="both", expand=True, padx=6, pady=6)
 
-    def _build_settings_tab(self) -> None:
-        tab = self.tab_settings
-
-        c_mode = ttk.LabelFrame(tab, text="Mode Balasan", padding=10)
+    def _build_settings_page(self, tab: ctk.CTkFrame) -> None:
+        c_mode = ctk.CTkFrame(tab, corner_radius=10)
         c_mode.pack(fill="x")
-        mr = ttk.Frame(c_mode)
-        mr.pack(fill="x")
-        ttk.Checkbutton(
-            mr,
+        ctk.CTkLabel(c_mode, text="Mode Balasan", font=("Segoe UI", 13, "bold")).pack(
+            anchor="w", padx=14, pady=(10, 6)
+        )
+        ctk.CTkSwitch(
+            c_mode,
             text="Balasan Premade (pakai daftar aturan kata kunci/regex)",
             variable=self.v_premade,
             command=self._on_settings_change,
-        ).pack(anchor="w")
-        ttk.Checkbutton(
-            mr,
+        ).pack(anchor="w", padx=14, pady=3)
+        ctk.CTkSwitch(
+            c_mode,
             text="Balasan AI (LLM) — dipakai untuk aturan bertipe 'ai'",
             variable=self.v_ai,
             command=self._on_settings_change,
-        ).pack(anchor="w", pady=(4, 0))
-        ttk.Label(c_mode, textvariable=self.v_mode_hint, foreground="#555555").pack(anchor="w", pady=(6, 0))
+        ).pack(anchor="w", padx=14, pady=3)
+        ctk.CTkLabel(
+            c_mode, textvariable=self.v_mode_hint, text_color=("gray35", "gray70")
+        ).pack(anchor="w", padx=14, pady=(4, 10))
 
-        c_time = ttk.LabelFrame(tab, text="Jeda & Delay Pengiriman", padding=10)
+        c_time = ctk.CTkFrame(tab, corner_radius=10)
         c_time.pack(fill="x", pady=(10, 0))
-        tr = ttk.Frame(c_time)
-        tr.pack(fill="x")
-        ttk.Label(tr, text="Cooldown per chat (detik):").pack(side="left")
-        ttk.Entry(tr, textvariable=self.v_cooldown, width=8).pack(side="left", padx=(6, 20))
-        ttk.Label(tr, text="Delay acak sebelum balas (min - maks detik):").pack(side="left")
-        ttk.Entry(tr, textvariable=self.v_dmin, width=6).pack(side="left", padx=(6, 4))
-        ttk.Label(tr, text="s/d").pack(side="left")
-        ttk.Entry(tr, textvariable=self.v_dmax, width=6).pack(side="left", padx=(4, 0))
+        ctk.CTkLabel(c_time, text="Jeda & Delay Pengiriman", font=("Segoe UI", 13, "bold")).pack(
+            anchor="w", padx=14, pady=(10, 6)
+        )
+        tr = ctk.CTkFrame(c_time, fg_color="transparent")
+        tr.pack(fill="x", padx=14, pady=(0, 12))
+        ctk.CTkLabel(tr, text="Cooldown per chat (detik):").pack(side="left")
+        ctk.CTkEntry(tr, textvariable=self.v_cooldown, width=75).pack(side="left", padx=(6, 20))
+        ctk.CTkLabel(tr, text="Delay acak balas (min - maks dtk):").pack(side="left")
+        ctk.CTkEntry(tr, textvariable=self.v_dmin, width=55).pack(side="left", padx=(6, 4))
+        ctk.CTkLabel(tr, text="s/d").pack(side="left")
+        ctk.CTkEntry(tr, textvariable=self.v_dmax, width=55).pack(side="left", padx=(4, 0))
 
-        c_filter = ttk.LabelFrame(tab, text="Cakupan, Filter & Blacklist", padding=10)
+        c_filter = ctk.CTkFrame(tab, corner_radius=10)
         c_filter.pack(fill="x", pady=(10, 0))
         c_filter.columnconfigure(1, weight=1)
-        ttk.Checkbutton(
+        ctk.CTkLabel(c_filter, text="Cakupan, Filter & Blacklist", font=("Segoe UI", 13, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 6)
+        )
+        ctk.CTkSwitch(
             c_filter, text="Balas juga di grup", variable=self.v_groups, command=self._mark_settings_dirty
-        ).grid(row=0, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=14, pady=3)
+        ctk.CTkSwitch(
             c_filter, text="Abaikan pesan dari bot", variable=self.v_bots, command=self._mark_settings_dirty
-        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        ttk.Checkbutton(
+        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=14, pady=3)
+        ctk.CTkSwitch(
             c_filter,
             text="Abaikan pesan servis Telegram (join, leave, pin, dll.)",
             variable=self.v_service,
             command=self._mark_settings_dirty,
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=14, pady=3)
 
-        ttk.Label(c_filter, text="Blacklist ID user (pisah koma):").grid(row=3, column=0, sticky="w", pady=(10, 0))
-        ttk.Entry(c_filter, textvariable=self.v_blacklist).grid(
-            row=3, column=1, sticky="ew", padx=(8, 0), pady=(10, 0)
+        ctk.CTkLabel(c_filter, text="Blacklist ID user (pisah koma):").grid(
+            row=4, column=0, sticky="w", padx=(14, 0), pady=(10, 0)
         )
-        ttk.Label(
+        ctk.CTkEntry(c_filter, textvariable=self.v_blacklist).grid(
+            row=4, column=1, sticky="ew", padx=(8, 14), pady=(10, 0)
+        )
+        ctk.CTkLabel(
             c_filter,
             text="Contoh: 123456789, 987654321. ID bisa dilihat dari log [MASUK] di sebelah nama pengirim.",
-            foreground="#555555",
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
+            text_color=("gray35", "gray70"),
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=14, pady=(4, 12))
 
-        srow = ttk.Frame(tab)
+        srow = ctk.CTkFrame(tab, fg_color="transparent")
         srow.pack(fill="x", pady=(14, 0))
-        ttk.Button(srow, text="Simpan Pengaturan (Ctrl+S)", command=self.save_settings).pack(side="left")
+        ctk.CTkButton(srow, text="Simpan Pengaturan (Ctrl+S)", command=self.save_settings).pack(side="left")
         self.v_settings_dirty = tk.StringVar(value="")
-        self.lbl_settings_dirty = ttk.Label(srow, textvariable=self.v_settings_dirty, foreground="#9a6700")
-        self.lbl_settings_dirty.pack(side="left", padx=(10, 0))
+        self.lbl_settings_dirty = ctk.CTkLabel(
+            srow, textvariable=self.v_settings_dirty, text_color="#d29922"
+        )
+        self.lbl_settings_dirty.pack(side="left", padx=(12, 0))
 
         for var in (self.v_cooldown, self.v_dmin, self.v_dmax, self.v_blacklist):
             var.trace_add("write", lambda *_: self._mark_settings_dirty())
 
     def _on_ctrl_s(self, _event=None) -> None:
-        idx = self.notebook.index(self.notebook.select())
-        if idx == 1:
+        if self.active_page == "rules":
             self.save_rule()
-        elif idx == 2:
+        elif self.active_page == "ai":
             self.ai_prompt_panel.save_prompt()
-        elif idx == 3:
+        elif self.active_page == "settings":
             self.save_settings()
 
     def _mark_settings_dirty(self) -> None:
         if self._loading_settings:
             return
         self.v_settings_dirty.set("● Belum disimpan")
-        self.lbl_settings_dirty.configure(foreground="#9a6700")
+        self.lbl_settings_dirty.configure(text_color="#d29922")
 
     def _on_settings_change(self) -> None:
         self.update_mode_hint()
@@ -514,7 +685,7 @@ class App:
         if self._loading_rule:
             return
         self.v_rule_dirty.set("● Belum disimpan")
-        self.lbl_rule_dirty.configure(foreground="#9a6700")
+        self.lbl_rule_dirty.configure(text_color="#d29922")
 
     def _quick_save_mode(self) -> None:
         mode = flags_to_mode(bool(self.v_premade.get()), bool(self.v_ai.get()))
@@ -523,7 +694,6 @@ class App:
                 "Pilih minimal satu mode",
                 "Minimal satu mode (Premade atau AI) harus tetap aktif.",
             )
-            # Revert based on current config
             llm_enabled = bool((self.cfg.get("llm") or {}).get("enabled", False))
             p, a = mode_to_flags(self.cfg.get("reply_mode", "both"), llm_enabled)
             self._loading_settings = True
@@ -539,9 +709,8 @@ class App:
         self.refresh_llm_info()
         self.flash("Mode balasan diperbarui.")
 
-    def _quick_select_primary_ai(self, _event=None) -> None:
-        chosen = self.v_primary_ai.get()
-        if not chosen:
+    def _quick_select_primary_ai(self, chosen: str) -> None:
+        if not chosen or chosen == "-":
             return
         engines = list((self.cfg.get("llm") or {}).get("engines") or [])
         target_idx = next(
@@ -565,19 +734,19 @@ class App:
         if use_premade and use_ai:
             self.v_mode_hint.set("Aktif: Premade dulu, pesan lain dijawab AI")
             if hasattr(self, "lbl_mode_hint"):
-                self.lbl_mode_hint.configure(foreground="#1a7f37")
+                self.lbl_mode_hint.configure(text_color="#3fb950")
         elif use_premade:
             self.v_mode_hint.set("Aktif: Premade saja (aturan kata kunci)")
             if hasattr(self, "lbl_mode_hint"):
-                self.lbl_mode_hint.configure(foreground="#0969da")
+                self.lbl_mode_hint.configure(text_color="#58a6ff")
         elif use_ai:
             self.v_mode_hint.set("Aktif: AI (LLM) saja")
             if hasattr(self, "lbl_mode_hint"):
-                self.lbl_mode_hint.configure(foreground="#8250df")
+                self.lbl_mode_hint.configure(text_color="#bc8cff")
         else:
             self.v_mode_hint.set("Pilih minimal satu mode!")
             if hasattr(self, "lbl_mode_hint"):
-                self.lbl_mode_hint.configure(foreground="#cf222e")
+                self.lbl_mode_hint.configure(text_color="#f85149")
 
     def load_settings(self) -> None:
         self._loading_settings = True
@@ -607,7 +776,7 @@ class App:
     def refresh_llm_info(self) -> None:
         llm = self.cfg.get("llm") or {}
         engines = [engine.normalize(item) for item in llm.get("engines") or []]
-        labels = [item["label"] for item in engines]
+        labels = [item["label"] for item in engines] or ["-"]
         if hasattr(self, "cmb_primary_ai"):
             self.cmb_primary_ai.configure(values=labels)
         active = [item["label"] for item in engines if item.get("enabled", True)]
@@ -617,7 +786,7 @@ class App:
 
         if not llm.get("enabled", False):
             self.v_llm_info.set("AI: nonaktif")
-            self.v_primary_ai.set(active[0] if active else (labels[0] if labels else ""))
+            self.v_primary_ai.set(active[0] if active else labels[0])
             self.v_hdr_summary.set(f"Mode: {mode_lbl}")
             return
         if active:
@@ -626,12 +795,12 @@ class App:
             self.v_llm_info.set(f"Sumber AI utama: {active[0]}{extra}")
             self.v_hdr_summary.set(f"Mode: {mode_lbl}  |  AI #1: {active[0]}{extra}")
             return
-        self.v_primary_ai.set(labels[0] if labels else "")
+        self.v_primary_ai.set(labels[0])
         self.v_llm_info.set("AI aktif (belum ada sumber aktif)")
         self.v_hdr_summary.set(f"Mode: {mode_lbl}  |  AI: belum ada sumber aktif")
 
     def open_ai(self, tab: int = 0) -> None:
-        self.notebook.select(2)
+        self.select_page("ai")
 
     def open_check(self) -> None:
         CheckDialog(self)
@@ -643,16 +812,13 @@ class App:
         st = get_account_status(self.cfg)
         if st["logged_in"]:
             name = st["name"] or (f"@{st['username']}" if st["username"] else st["phone"]) or st["session_name"]
-            if st["username"] and st["name"]:
-                display = f"{st['name']} (@{st['username']})"
-            else:
-                display = name
+            display = f"{st['name']} (@{st['username']})" if (st["username"] and st["name"]) else name
             self.v_account.set(display)
-            self.lbl_account.configure(foreground="#1a7f37")
+            self.lbl_account.configure(text_color="#3fb950")
             self.btn_account.configure(text="Kelola Akun...")
         else:
             self.v_account.set("Belum login")
-            self.lbl_account.configure(foreground="#b3261e")
+            self.lbl_account.configure(text_color="#f85149")
             self.btn_account.configure(text="Login Telegram...")
 
     def open_account(self) -> None:
@@ -691,7 +857,7 @@ class App:
             return
         self.login_proc = None
         self.refresh_account()
-        self.refresh_status()
+        self.refresh_status(reschedule=False)
 
     def save_settings(self) -> None:
         try:
@@ -743,12 +909,13 @@ class App:
         )
         self.load_settings()
         self.v_settings_dirty.set("✓ Tersimpan")
-        self.lbl_settings_dirty.configure(foreground="#1a7f37")
+        self.lbl_settings_dirty.configure(text_color="#3fb950")
         self.flash("Pengaturan disimpan.")
 
     def flash(self, text: str) -> None:
         if not self._starting and not self._stopping:
             self.status.set(text)
+            self.status_label.configure(text_color="#58a6ff")
             self.root.after(2500, lambda: self.refresh_status(reschedule=False))
 
     def _refresh_rule_labels(self) -> None:
@@ -930,7 +1097,7 @@ class App:
         save_fields(self.cfg, "rules")
         self.fill_rules(self.index)
         self.v_rule_dirty.set("✓ Tersimpan")
-        self.lbl_rule_dirty.configure(foreground="#1a7f37")
+        self.lbl_rule_dirty.configure(text_color="#3fb950")
         self.flash("Aturan disimpan.")
 
     def run_rule_sim(self) -> None:
@@ -940,10 +1107,16 @@ class App:
     def refresh_status(self, reschedule: bool = True) -> None:
         if not self._starting and not self._stopping:
             running = alive(read_pid())
-            self.status.set("Berjalan" if running else "Berhenti")
-            self.status_label.configure(foreground="#1a7f37" if running else "#b3261e")
-            self.btn_start.configure(state="disabled" if running else "normal")
-            self.btn_stop.configure(state="normal" if running else "disabled")
+            self.status.set("● Berjalan" if running else "● Berhenti")
+            self.status_label.configure(text_color="#3fb950" if running else "#f85149")
+            self.btn_start.configure(
+                state="disabled" if running else "normal",
+                fg_color="gray35" if running else "#1a7f37",
+            )
+            self.btn_stop.configure(
+                state="normal" if running else "disabled",
+                fg_color="#a12622" if running else "gray35",
+            )
         if reschedule:
             self.root.after(1500, self.refresh_status)
 
@@ -970,8 +1143,8 @@ class App:
         self._starting = True
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="disabled")
-        self.status.set("Menyalakan...")
-        self.status_label.configure(foreground="#9a6700")
+        self.status.set("● Menyalakan...")
+        self.status_label.configure(text_color="#d29922")
         self.bot_proc = subprocess.Popen(
             [sys.executable, "autoreply.py"],
             cwd=str(BASE),
@@ -1018,8 +1191,8 @@ class App:
         self.btn_start.configure(state="disabled")
         self.btn_stop.configure(state="disabled")
         STOP_PATH.write_text("stop", encoding="utf-8")
-        self.status.set("Menghentikan...")
-        self.status_label.configure(foreground="#9a6700")
+        self.status.set("● Menghentikan...")
+        self.status_label.configure(text_color="#d29922")
         self.root.after(300, lambda: self.wait_stop(pid, 0, on_done))
 
     def wait_stop(self, pid: int, tries: int, on_done=None) -> None:
@@ -1072,7 +1245,7 @@ class App:
         if force or body != self._log_cache or filter_mode != self._log_filter_cache:
             self._log_cache = body
             self._log_filter_cache = filter_mode
-            y_first, _ = self.log.yview()
+            y_first, _ = self.log._textbox.yview()
             self.log.configure(state="normal")
             self.log.delete("1.0", "end")
             for idx, line in enumerate(lines):
@@ -1087,7 +1260,7 @@ class App:
             if self.v_autoscroll.get():
                 self.log.see("end")
             else:
-                self.log.yview_moveto(y_first)
+                self.log._textbox.yview_moveto(y_first)
 
         if not force:
             self.root.after(2000, self.tail_log)
@@ -1117,7 +1290,7 @@ def main() -> None:
         return
     GUI_PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     try:
-        root = tk.Tk()
+        root = ctk.CTk()
         App(root)
         root.mainloop()
     finally:

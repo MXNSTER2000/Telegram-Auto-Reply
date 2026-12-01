@@ -3,10 +3,11 @@ import logging
 import os
 import sys
 import tempfile
-import tkinter as tk
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+
+import customtkinter as ctk
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -227,11 +228,15 @@ class GuiHelpersAndSmokeTests(unittest.TestCase):
         self.assertIn("akan dijawab AI", gui.simulate_rule(cfg, "tanya produk"))
 
     def test_tkinter_dialogs_construct_cleanly(self) -> None:
-        root = tk.Tk()
+        root = ctk.CTk()
         root.withdraw()
         try:
             app = gui.App(root)
-            self.assertEqual(app.notebook.index("end"), 4)
+            self.assertEqual(len(app.pages), 4)
+            for page_key in ("dash", "rules", "ai", "settings"):
+                app.select_page(page_key)
+                self.assertEqual(app.active_page, page_key)
+
             mode = app.cfg.get("reply_mode", "both")
             self.assertEqual(app.v_premade.get(), mode in ("premade", "both"))
             self.assertEqual(app.v_ai.get(), mode in ("ai", "both"))
@@ -251,20 +256,28 @@ class GuiHelpersAndSmokeTests(unittest.TestCase):
             acc_dlg = dialogs.AccountDialog(app)
             st = dialogs.get_account_status(app.cfg)
             if st["logged_in"]:
-                self.assertEqual(str(acc_dlg.btn_login["state"]), "disabled")
-                self.assertEqual(str(acc_dlg.btn_logout["state"]), "normal")
+                self.assertEqual(str(acc_dlg.btn_login.cget("state")), "disabled")
+                self.assertEqual(str(acc_dlg.btn_logout.cget("state")), "normal")
             else:
-                self.assertEqual(str(acc_dlg.btn_login["state"]), "normal")
-                self.assertEqual(str(acc_dlg.btn_logout["state"]), "disabled")
+                self.assertEqual(str(acc_dlg.btn_login.cget("state")), "normal")
+                self.assertEqual(str(acc_dlg.btn_logout.cget("state")), "disabled")
             acc_dlg.destroy()
         finally:
+            try:
+                root.update()
+            except Exception:
+                pass
             root.destroy()
 
-        root2 = tk.Tk()
+        root2 = ctk.CTk()
         root2.withdraw()
         try:
             login_gui.LoginApp(root2)
         finally:
+            try:
+                root2.update()
+            except Exception:
+                pass
             root2.destroy()
 
 

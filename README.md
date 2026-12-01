@@ -1,6 +1,6 @@
 # Telegram Auto Reply
 
-Aplikasi auto-reply untuk akun Telegram pribadi (userbot) berbasis Python (`kurigram` / Pyrogram) dengan antarmuka GUI `tkinter` dan dukungan balasan **Premade** (kata kunci/regex), **AI (LLM)** berantai (*fallback chain*), atau **keduanya**.
+Aplikasi auto-reply untuk akun Telegram pribadi (userbot) berbasis Python (`kurigram` / Pyrogram) dengan antarmuka GUI modern `CustomTkinter` (Dark/Light/System) dan dukungan balasan **Premade** (kata kunci/regex), **AI (LLM)** berantai (*fallback chain*), atau **keduanya**.
 
 ## Fitur Utama
 - **Mode Fleksibel**: Pilih **Balasan Premade**, **Balasan AI (LLM)**, atau centang **keduanya** (premade dicoba lebih dulu, pesan lain dijawab AI).
@@ -39,11 +39,12 @@ Aplikasi auto-reply untuk akun Telegram pribadi (userbot) berbasis Python (`kuri
 3. Pada panel kanan (**Pre-Prompt, Info Usaha & Parameter**), atur gaya balasan, info usaha/FAQ, lalu uji langsung di kotak **Uji Live Pre-Prompt & Rantai AI** (tekan `Ctrl+S` untuk menyimpan tab aktif).
 
 ## Menjalankan Aplikasi
-- **Mode GUI**: Klik ganda `Auto Reply.bat` lalu tekan **Mulai**. GUI dibagi menjadi 4 tab:
-  1. **Dasbor & Log** — kontrol cepat mode & AI utama, filter log (`Semua`, `Chat`, `AI`, `Error`), dan monitor log.
+- **Mode GUI**: Klik ganda `Auto Reply.bat` lalu tekan **Mulai**. Navigasi sidebar terdiri dari 4 halaman:
+  1. **Dasbor & Log** — kontrol cepat mode (*switch* Premade/AI) & AI utama, filter log (`Semua`, `Chat`, `AI`, `Error`), dan monitor log berwarna.
   2. **Aturan Balasan** — daftar aturan, editor lengkap, dan **Uji Aturan Cepat**.
   3. **Kelola AI & Pre-Prompt** — pengelola sumber AI berurutan, editor pre-prompt/konteks, dan uji live inline.
   4. **Pengaturan Bot** — mode balasan, cooldown/delay, filter grup/bot/servis, dan blacklist ID user.
+  - Pilihan **Tema** (`System`, `Dark`, `Light`) tersedia di bagian bawah sidebar.
 - **Mode Terminal**: Jalankan `start.bat`.
 
 ## Menjalankan Pengujian

@@ -5,6 +5,8 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
 
+import customtkinter as ctk
+
 import engine
 from envutil import set_env_values
 
@@ -40,6 +42,56 @@ PROMPT_TEMPLATES = {
         "atas informasi yang tidak tercantum pada konteks."
     ),
 }
+
+
+def style_treeview(master=None) -> None:
+    """Style ttk.Treeview to match CustomTkinter Light/Dark mode."""
+    mode = ctk.get_appearance_mode()
+    style = ttk.Style(master)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    if mode == "Dark":
+        bg = "#2b2b2b"
+        fg = "#e6edf3"
+        head_bg = "#1f242b"
+        head_fg = "#f0f6fc"
+        sel_bg = "#1f6feb"
+        border = "#30363d"
+    else:
+        bg = "#ffffff"
+        fg = "#1f2328"
+        head_bg = "#f0f3f6"
+        head_fg = "#1f2328"
+        sel_bg = "#0969da"
+        border = "#d0d7de"
+
+    style.configure(
+        "Modern.Treeview",
+        background=bg,
+        foreground=fg,
+        fieldbackground=bg,
+        bordercolor=border,
+        borderwidth=0,
+        rowheight=28,
+        font=("Segoe UI", 10),
+    )
+    style.map(
+        "Modern.Treeview",
+        background=[("selected", sel_bg)],
+        foreground=[("selected", "#ffffff")],
+    )
+    style.configure(
+        "Modern.Treeview.Heading",
+        background=head_bg,
+        foreground=head_fg,
+        bordercolor=border,
+        relief="flat",
+        font=("Segoe UI", 10, "bold"),
+        padding=(6, 5),
+    )
+    style.map("Modern.Treeview.Heading", background=[("active", head_bg)])
 
 
 def read_env() -> dict:
@@ -127,11 +179,11 @@ def get_account_status(cfg: dict | None = None) -> dict:
     }
 
 
-class AISourcesPanel(ttk.Frame):
+class AISourcesPanel(ctk.CTkFrame):
     """Embeddable AI source selector and fallback-chain manager."""
 
     def __init__(self, parent, app, prompt_panel_getter=None) -> None:
-        super().__init__(parent, padding=8)
+        super().__init__(parent, fg_color="transparent")
         self.app = app
         self.prompt_panel_getter = prompt_panel_getter
         self.engines: list[dict] = []
@@ -139,53 +191,84 @@ class AISourcesPanel(ttk.Frame):
         self.reload_from_cfg()
 
     def _build(self) -> None:
-        ttk.Label(
+        ctk.CTkLabel(
             self,
-            text="Urutan AI (#1 dicoba lebih dulu). Sumber yang nonaktif dilewati.",
-            foreground="#555555",
-            wraplength=500,
-        ).pack(anchor="w")
+            text="Urutan AI (#1 dicoba lebih dulu). Sumber yang nonaktif otomatis dilewati.",
+            text_color=("gray35", "gray70"),
+            wraplength=480,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 6))
 
-        tree_wrap = ttk.Frame(self)
-        tree_wrap.pack(fill="both", expand=True, pady=(6, 0))
+        tree_wrap = ctk.CTkFrame(self, corner_radius=8)
+        tree_wrap.pack(fill="both", expand=True)
+        style_treeview(tree_wrap)
         cols = ("order", "name", "type", "model", "status")
-        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=10)
+        self.tree = ttk.Treeview(
+            tree_wrap, columns=cols, show="headings", height=10, style="Modern.Treeview"
+        )
         self.tree.heading("order", text="#")
         self.tree.heading("name", text="Sumber AI")
         self.tree.heading("type", text="Tipe")
         self.tree.heading("model", text="Model / Perintah")
         self.tree.heading("status", text="Status")
-        self.tree.column("order", width=34, anchor="center", stretch=False)
-        self.tree.column("name", width=180, anchor="w")
-        self.tree.column("type", width=52, anchor="center", stretch=False)
-        self.tree.column("model", width=155, anchor="w")
-        self.tree.column("status", width=150, anchor="w")
+        self.tree.column("order", width=36, minwidth=32, anchor="center", stretch=False)
+        self.tree.column("name", width=210, minwidth=140, anchor="w")
+        self.tree.column("type", width=55, minwidth=45, anchor="center", stretch=False)
+        self.tree.column("model", width=200, minwidth=130, anchor="w")
+        self.tree.column("status", width=200, minwidth=130, anchor="w")
         sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        sbx = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=sb.set, xscrollcommand=sbx.set)
+        self.tree.grid(row=0, column=0, sticky="nsew", padx=(4, 0), pady=(4, 0))
+        sb.grid(row=0, column=1, sticky="ns", padx=(0, 4), pady=(4, 0))
+        sbx.grid(row=1, column=0, sticky="ew", padx=(4, 0), pady=(0, 4))
+        tree_wrap.grid_rowconfigure(0, weight=1)
+        tree_wrap.grid_columnconfigure(0, weight=1)
         self.tree.bind("<Double-1>", lambda _e: self.edit_engine())
 
-        row1 = ttk.Frame(self)
+        row1 = ctk.CTkFrame(self, fg_color="transparent")
         row1.pack(fill="x", pady=(8, 0))
-        ttk.Button(row1, text="Jadikan Utama (#1)", command=self.promote_selected).pack(side="left")
-        ttk.Button(row1, text="Pakai Ini Saja", command=self.use_only_selected).pack(side="left", padx=5)
-        ttk.Button(row1, text="Aktif / Nonaktif", command=self.toggle_engine).pack(side="left")
-        ttk.Button(row1, text="Naik", command=lambda: self.move_engine(-1)).pack(side="left", padx=(10, 0))
-        ttk.Button(row1, text="Turun", command=lambda: self.move_engine(1)).pack(side="left", padx=4)
+        ctk.CTkButton(row1, text="Jadikan Utama (#1)", width=130, command=self.promote_selected).pack(
+            side="left"
+        )
+        ctk.CTkButton(
+            row1, text="Pakai Ini Saja", width=105, fg_color="#3b5998", command=self.use_only_selected
+        ).pack(side="left", padx=5)
+        ctk.CTkButton(
+            row1, text="Aktif / Nonaktif", width=110, fg_color="gray40", command=self.toggle_engine
+        ).pack(side="left")
+        ctk.CTkButton(row1, text="▼", width=32, fg_color="gray40", command=lambda: self.move_engine(1)).pack(
+            side="right"
+        )
+        ctk.CTkButton(row1, text="▲", width=32, fg_color="gray40", command=lambda: self.move_engine(-1)).pack(
+            side="right", padx=(0, 4)
+        )
 
-        row2 = ttk.Frame(self)
+        row2 = ctk.CTkFrame(self, fg_color="transparent")
         row2.pack(fill="x", pady=(6, 0))
-        ttk.Button(row2, text="+ Tambah...", command=self.add_engine).pack(side="left")
-        ttk.Button(row2, text="Ubah...", command=self.edit_engine).pack(side="left", padx=5)
-        ttk.Button(row2, text="Hapus", command=self.remove_engine).pack(side="left")
-        ttk.Button(row2, text="Tes Sumber Ini", command=self.test_selected_engine).pack(side="right")
-        ttk.Button(row2, text="Segarkan", command=self.refresh_engines).pack(side="right", padx=5)
+        ctk.CTkButton(row2, text="+ Tambah", width=88, command=self.add_engine).pack(side="left")
+        ctk.CTkButton(row2, text="Ubah...", width=76, fg_color="gray40", command=self.edit_engine).pack(
+            side="left", padx=5
+        )
+        ctk.CTkButton(
+            row2, text="Hapus", width=70, fg_color="#a12622", hover_color="#7d1c19", command=self.remove_engine
+        ).pack(side="left")
+        ctk.CTkButton(
+            row2, text="Tes Sumber Ini", width=110, fg_color="#1a7f37", hover_color="#136129",
+            command=self.test_selected_engine,
+        ).pack(side="right")
+        ctk.CTkButton(row2, text="Segarkan", width=80, fg_color="gray40", command=self.refresh_engines).pack(
+            side="right", padx=5
+        )
 
         self.v_source_status = tk.StringVar(value="")
-        ttk.Label(self, textvariable=self.v_source_status, foreground="#444444", wraplength=520).pack(
-            anchor="w", pady=(8, 0)
-        )
+        ctk.CTkLabel(
+            self,
+            textvariable=self.v_source_status,
+            text_color=("gray30", "gray75"),
+            wraplength=490,
+            justify="left",
+        ).pack(anchor="w", pady=(8, 0))
 
     def reload_from_cfg(self) -> None:
         llm = self.app.cfg.get("llm") or {}
@@ -226,7 +309,7 @@ class AISourcesPanel(ttk.Frame):
             rows.append(state + (f" — {note}" if note else ""))
         try:
             self.after(0, lambda: self._apply_probe(rows))
-        except tk.TclError:
+        except (tk.TclError, RuntimeError):
             pass
 
     def _apply_probe(self, rows: list[str]) -> None:
@@ -255,7 +338,7 @@ class AISourcesPanel(ttk.Frame):
         if index is None:
             return
         name = self.engines[index]["label"]
-        if not messagebox.askyesno("Hapus sumber", f"Hapus '{name}' dari daftar?", parent=self):
+        if not messagebox.askyesno("Hapus sumber", f"Hapus '{name}' dari daftar?", parent=self.winfo_toplevel()):
             return
         del self.engines[index]
         self.persist_engines()
@@ -276,7 +359,9 @@ class AISourcesPanel(ttk.Frame):
     def promote_selected(self) -> None:
         index = self.selected_index()
         if index is None:
-            messagebox.showinfo("Pilih sumber", "Pilih salah satu sumber AI di tabel dulu.", parent=self)
+            messagebox.showinfo(
+                "Pilih sumber", "Pilih salah satu sumber AI di tabel dulu.", parent=self.winfo_toplevel()
+            )
             return
         item = self.engines.pop(index)
         item["enabled"] = True
@@ -297,7 +382,9 @@ class AISourcesPanel(ttk.Frame):
     def use_only_selected(self) -> None:
         index = self.selected_index()
         if index is None:
-            messagebox.showinfo("Pilih sumber", "Pilih salah satu sumber AI di tabel dulu.", parent=self)
+            messagebox.showinfo(
+                "Pilih sumber", "Pilih salah satu sumber AI di tabel dulu.", parent=self.winfo_toplevel()
+            )
             return
         for i, item in enumerate(self.engines):
             item["enabled"] = i == index
@@ -308,7 +395,9 @@ class AISourcesPanel(ttk.Frame):
     def test_selected_engine(self) -> None:
         index = self.selected_index()
         if index is None:
-            messagebox.showinfo("Pilih sumber", "Pilih salah satu sumber AI di tabel dulu.", parent=self)
+            messagebox.showinfo(
+                "Pilih sumber", "Pilih salah satu sumber AI di tabel dulu.", parent=self.winfo_toplevel()
+            )
             return
         eng = engine.normalize(self.engines[index])
         prompt_panel = self.prompt_panel_getter() if self.prompt_panel_getter else None
@@ -346,22 +435,26 @@ class AISourcesPanel(ttk.Frame):
             if prompt_panel is not None:
                 prompt_panel.show_test_result(f"[GAGAL - {label} ({elapsed:.1f} dtk)]\n{error}")
             else:
-                messagebox.showerror("Tes sumber gagal", f"{label}:\n\n{error[:1500]}", parent=self)
+                messagebox.showerror(
+                    "Tes sumber gagal", f"{label}:\n\n{error[:1500]}", parent=self.winfo_toplevel()
+                )
         else:
             self.v_source_status.set(f"Berhasil dari {label} ({elapsed:.1f} dtk).")
             if prompt_panel is not None:
                 prompt_panel.show_test_result(f"[OK - {label} ({elapsed:.1f} dtk)]\n{answer}")
             else:
                 messagebox.showinfo(
-                    "Tes berhasil", f"Sumber: {label} ({elapsed:.1f} dtk)\n\n{answer[:1500]}", parent=self
+                    "Tes berhasil",
+                    f"Sumber: {label} ({elapsed:.1f} dtk)\n\n{answer[:1500]}",
+                    parent=self.winfo_toplevel(),
                 )
 
 
-class AIPromptPanel(ttk.Frame):
+class AIPromptPanel(ctk.CTkFrame):
     """Embeddable pre-prompt, knowledge, parameters, and inline live AI test panel."""
 
     def __init__(self, parent, app, sources_panel_getter=None) -> None:
-        super().__init__(parent, padding=8)
+        super().__init__(parent, fg_color="transparent")
         self.app = app
         self.sources_panel_getter = sources_panel_getter
         self._dirty = False
@@ -374,57 +467,76 @@ class AIPromptPanel(ttk.Frame):
         self.rowconfigure(1, weight=1)
         self.rowconfigure(2, weight=1)
 
-        tpl_row = ttk.Frame(self)
+        tpl_row = ctk.CTkFrame(self, fg_color="transparent")
         tpl_row.grid(row=0, column=0, columnspan=2, sticky="ew")
-        ttk.Label(tpl_row, text="Template:").pack(side="left")
+        ctk.CTkLabel(tpl_row, text="Template:").pack(side="left")
         self.v_template = tk.StringVar(value=list(PROMPT_TEMPLATES)[0])
-        ttk.Combobox(
-            tpl_row, textvariable=self.v_template, values=list(PROMPT_TEMPLATES), state="readonly", width=28
-        ).pack(side="left", padx=(6, 6))
-        ttk.Button(tpl_row, text="Terapkan", command=self.apply_template).pack(side="left")
-        ttk.Button(tpl_row, text="Reset Default", command=self.reset_prompt).pack(side="right")
+        ctk.CTkOptionMenu(
+            tpl_row, variable=self.v_template, values=list(PROMPT_TEMPLATES), width=230
+        ).pack(side="left", padx=8)
+        ctk.CTkButton(tpl_row, text="Terapkan", width=85, command=self.apply_template).pack(side="left")
+        ctk.CTkButton(
+            tpl_row, text="Reset Default", width=105, fg_color="gray40", command=self.reset_prompt
+        ).pack(side="right")
 
-        ttk.Label(self, text="Pre-Prompt\n(Instruksi Sistem):").grid(row=1, column=0, sticky="nw", pady=(8, 0))
-        self.txt_prompt = tk.Text(self, height=5, wrap="word", font=("Segoe UI", 9))
+        ctk.CTkLabel(self, text="Pre-Prompt\n(Instruksi Sistem):", justify="left").grid(
+            row=1, column=0, sticky="nw", pady=(8, 0)
+        )
+        self.txt_prompt = ctk.CTkTextbox(self, height=110, wrap="word", font=("Segoe UI", 12))
         self.txt_prompt.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(8, 0))
 
-        ttk.Label(self, text="Info Usaha / FAQ\n(Konteks AI):").grid(row=2, column=0, sticky="nw", pady=(8, 0))
-        self.txt_knowledge = tk.Text(self, height=4, wrap="word", font=("Segoe UI", 9))
+        ctk.CTkLabel(self, text="Info Usaha / FAQ\n(Konteks AI):", justify="left").grid(
+            row=2, column=0, sticky="nw", pady=(8, 0)
+        )
+        self.txt_knowledge = ctk.CTkTextbox(self, height=85, wrap="word", font=("Segoe UI", 12))
         self.txt_knowledge.grid(row=2, column=1, sticky="nsew", padx=(8, 0), pady=(8, 0))
 
-        ttk.Label(self, text="Balasan Cadangan:").grid(row=3, column=0, sticky="w", pady=(8, 0))
+        ctk.CTkLabel(self, text="Balasan Cadangan:").grid(row=3, column=0, sticky="w", pady=(8, 0))
         self.v_fallback = tk.StringVar()
-        ttk.Entry(self, textvariable=self.v_fallback).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        ctk.CTkEntry(self, textvariable=self.v_fallback).grid(
+            row=3, column=1, sticky="ew", padx=(8, 0), pady=(8, 0)
+        )
 
-        params = ttk.Frame(self)
+        params = ctk.CTkFrame(self, fg_color="transparent")
         params.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         self.v_temp = tk.StringVar()
         self.v_tokens = tk.StringVar()
         self.v_history = tk.StringVar()
-        ttk.Label(params, text="Temperature:").pack(side="left")
-        ttk.Entry(params, textvariable=self.v_temp, width=5).pack(side="left", padx=(4, 12))
-        ttk.Label(params, text="Max Tokens:").pack(side="left")
-        ttk.Entry(params, textvariable=self.v_tokens, width=6).pack(side="left", padx=(4, 12))
-        ttk.Label(params, text="Riwayat (pasang):").pack(side="left")
-        ttk.Entry(params, textvariable=self.v_history, width=5).pack(side="left", padx=(4, 0))
+        ctk.CTkLabel(params, text="Temperature:").pack(side="left")
+        ctk.CTkEntry(params, textvariable=self.v_temp, width=60).pack(side="left", padx=(6, 16))
+        ctk.CTkLabel(params, text="Max Tokens:").pack(side="left")
+        ctk.CTkEntry(params, textvariable=self.v_tokens, width=70).pack(side="left", padx=(6, 16))
+        ctk.CTkLabel(params, text="Riwayat (pasang):").pack(side="left")
+        ctk.CTkEntry(params, textvariable=self.v_history, width=55).pack(side="left", padx=(6, 0))
 
-        save_row = ttk.Frame(self)
+        save_row = ctk.CTkFrame(self, fg_color="transparent")
         save_row.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Button(save_row, text="Simpan Pre-Prompt & Parameter", command=self.save_prompt).pack(side="left")
+        ctk.CTkButton(
+            save_row, text="Simpan Pre-Prompt (Ctrl+S)", width=190, command=self.save_prompt
+        ).pack(side="left")
         self.v_dirty = tk.StringVar(value="")
-        self.lbl_dirty = ttk.Label(save_row, textvariable=self.v_dirty, foreground="#9a6700")
+        self.lbl_dirty = ctk.CTkLabel(save_row, textvariable=self.v_dirty, text_color="#d29922")
         self.lbl_dirty.pack(side="left", padx=(10, 0))
 
-        test_box = ttk.LabelFrame(self, text="Uji Live Pre-Prompt & Rantai AI", padding=8)
+        test_box = ctk.CTkFrame(self, corner_radius=8)
         test_box.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         test_box.columnconfigure(1, weight=1)
-        ttk.Label(test_box, text="Pesan uji:").grid(row=0, column=0, sticky="w")
+        ctk.CTkLabel(test_box, text="Uji Live:", font=("Segoe UI", 12, "bold")).grid(
+            row=0, column=0, sticky="w", padx=(10, 0), pady=(8, 0)
+        )
         self.v_test_input = tk.StringVar(value="Halo kak, masih buka? Bisa tanya harga?")
-        ttk.Entry(test_box, textvariable=self.v_test_input).grid(row=0, column=1, sticky="ew", padx=(6, 6))
-        ttk.Button(test_box, text="Tes AI Sekarang", command=self.test_chain).grid(row=0, column=2)
+        ctk.CTkEntry(test_box, textvariable=self.v_test_input).grid(
+            row=0, column=1, sticky="ew", padx=8, pady=(8, 0)
+        )
+        ctk.CTkButton(
+            test_box, text="Tes AI Sekarang", width=120, fg_color="#1a7f37", hover_color="#136129",
+            command=self.test_chain,
+        ).grid(row=0, column=2, padx=(0, 10), pady=(8, 0))
 
-        self.txt_test_output = tk.Text(test_box, height=4, wrap="word", font=("Segoe UI", 9), state="disabled")
-        self.txt_test_output.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        self.txt_test_output = ctk.CTkTextbox(
+            test_box, height=80, wrap="word", font=("Segoe UI", 12), state="disabled"
+        )
+        self.txt_test_output.grid(row=1, column=0, columnspan=3, sticky="ew", padx=10, pady=8)
 
         self.txt_prompt.bind("<KeyRelease>", lambda _e: self._mark_dirty())
         self.txt_knowledge.bind("<KeyRelease>", lambda _e: self._mark_dirty())
@@ -436,7 +548,7 @@ class AIPromptPanel(ttk.Frame):
             return
         self._dirty = True
         self.v_dirty.set("● Belum disimpan")
-        self.lbl_dirty.configure(foreground="#9a6700")
+        self.lbl_dirty.configure(text_color="#d29922")
 
     def reload_from_cfg(self) -> None:
         self._loading = True
@@ -499,7 +611,7 @@ class AIPromptPanel(ttk.Frame):
             messagebox.showerror(
                 "Parameter tidak valid",
                 "Pastikan Temperature (0 - 2), Max Tokens (>= 20), dan Riwayat (>= 0) berupa angka valid.",
-                parent=self,
+                parent=self.winfo_toplevel(),
             )
             return None
         return {
@@ -521,7 +633,7 @@ class AIPromptPanel(ttk.Frame):
         save_fields(self.app.cfg, "llm")
         self._dirty = False
         self.v_dirty.set("✓ Tersimpan")
-        self.lbl_dirty.configure(foreground="#1a7f37")
+        self.lbl_dirty.configure(text_color="#3fb950")
         self.app.load_settings()
         self.app.flash("Pre-prompt & parameter AI disimpan.")
         return True
@@ -562,35 +674,34 @@ class AIPromptPanel(ttk.Frame):
             self.show_test_result(f"[Dijawab oleh {source} ({elapsed:.1f} dtk)]\n{answer}")
 
 
-class AIDialog(tk.Toplevel):
+class AIDialog(ctk.CTkToplevel):
     """Standalone modal wrapper around AISourcesPanel and AIPromptPanel."""
 
     def __init__(self, app, initial_tab: int = 0) -> None:
         super().__init__(app.root)
         self.app = app
         self.title("Pengaturan AI & Pre-Prompt")
-        self.geometry("840x650")
+        self.geometry("860x660")
         self.minsize(740, 560)
         self.transient(app.root)
         self.grab_set()
 
-        outer = ttk.Frame(self, padding=10)
-        outer.pack(fill="both", expand=True)
-
-        self.notebook = ttk.Notebook(outer)
-        self.notebook.pack(fill="both", expand=True)
+        self.tabview = ctk.CTkTabview(self)
+        self.tabview.pack(fill="both", expand=True, padx=12, pady=12)
+        t1 = self.tabview.add("1. Sumber AI (Selector & Prioritas)")
+        t2 = self.tabview.add("2. Pre-Prompt, Konteks & Parameter")
 
         self.sources_panel = AISourcesPanel(
-            self.notebook, app, prompt_panel_getter=lambda: self.prompt_panel
+            t1, app, prompt_panel_getter=lambda: self.prompt_panel
         )
+        self.sources_panel.pack(fill="both", expand=True, padx=4, pady=4)
         self.prompt_panel = AIPromptPanel(
-            self.notebook, app, sources_panel_getter=lambda: self.sources_panel
+            t2, app, sources_panel_getter=lambda: self.sources_panel
         )
-        self.notebook.add(self.sources_panel, text="1. Sumber AI (Selector & Prioritas)")
-        self.notebook.add(self.prompt_panel, text="2. Pre-Prompt, Konteks & Parameter")
+        self.prompt_panel.pack(fill="both", expand=True, padx=4, pady=4)
 
-        if initial_tab in (0, 1):
-            self.notebook.select(initial_tab)
+        if initial_tab == 1:
+            self.tabview.set("2. Pre-Prompt, Konteks & Parameter")
 
     @property
     def engines(self) -> list[dict]:
@@ -603,11 +714,11 @@ class AIDialog(tk.Toplevel):
         self.sources_panel.refresh_engines()
 
 
-class EngineEditDialog(tk.Toplevel):
+class EngineEditDialog(ctk.CTkToplevel):
     """Dialog to add or edit a single AI engine entry."""
 
     def __init__(self, parent, index: int | None = None) -> None:
-        super().__init__(parent)
+        super().__init__(parent.winfo_toplevel())
         self.parent = parent
         self.index = index
         data = (
@@ -617,7 +728,7 @@ class EngineEditDialog(tk.Toplevel):
         )
         self._args = list(data.get("args") or [])
         self.title("Ubah sumber AI" if index is not None else "Tambah sumber AI")
-        self.geometry("600x490")
+        self.geometry("600x540")
         self.transient(parent.winfo_toplevel())
         self.grab_set()
 
@@ -639,69 +750,75 @@ class EngineEditDialog(tk.Toplevel):
         self.v_timeout = tk.StringVar(value=str(int(data.get("timeout") or 40)))
         self.v_key_hint = tk.StringVar(value="")
 
-        outer = ttk.Frame(self, padding=12)
-        outer.pack(fill="both", expand=True)
+        outer = ctk.CTkFrame(self, fg_color="transparent")
+        outer.pack(fill="both", expand=True, padx=16, pady=14)
         outer.columnconfigure(1, weight=1)
 
-        ttk.Label(outer, text="Preset sumber:").grid(row=0, column=0, sticky="w")
-        box = ttk.Combobox(
-            outer, textvariable=self.v_preset_label, values=list(self.labels), state="readonly", width=36
-        )
-        box.grid(row=0, column=1, sticky="w", padx=(8, 0))
-        box.bind("<<ComboboxSelected>>", self.on_preset)
+        ctk.CTkLabel(outer, text="Preset sumber:").grid(row=0, column=0, sticky="w", pady=4)
+        ctk.CTkOptionMenu(
+            outer, variable=self.v_preset_label, values=list(self.labels), command=self.on_preset, width=300
+        ).grid(row=0, column=1, sticky="w", padx=(10, 0), pady=4)
 
-        ttk.Label(outer, text="Label tampilan:").grid(row=1, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(outer, textvariable=self.v_custom_label).grid(
-            row=1, column=1, sticky="ew", padx=(8, 0), pady=(8, 0)
+        ctk.CTkLabel(outer, text="Label tampilan:").grid(row=1, column=0, sticky="w", pady=4)
+        ctk.CTkEntry(outer, textvariable=self.v_custom_label).grid(
+            row=1, column=1, sticky="ew", padx=(10, 0), pady=4
         )
 
-        ttk.Label(outer, text="Tipe:").grid(row=2, column=0, sticky="w", pady=(8, 0))
-        ttk.Combobox(
-            outer, textvariable=self.v_type, values=["api", "local", "cli"], state="readonly", width=12
-        ).grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+        ctk.CTkLabel(outer, text="Tipe:").grid(row=2, column=0, sticky="w", pady=4)
+        ctk.CTkOptionMenu(
+            outer, variable=self.v_type, values=["api", "local", "cli"], width=120
+        ).grid(row=2, column=1, sticky="w", padx=(10, 0), pady=4)
 
-        ttk.Label(outer, text="Model:").grid(row=3, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(outer, textvariable=self.v_model).grid(row=3, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        ctk.CTkLabel(outer, text="Model:").grid(row=3, column=0, sticky="w", pady=4)
+        ctk.CTkEntry(outer, textvariable=self.v_model).grid(row=3, column=1, sticky="ew", padx=(10, 0), pady=4)
 
-        ttk.Label(outer, text="Base URL:").grid(row=4, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(outer, textvariable=self.v_base).grid(row=4, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        ctk.CTkLabel(outer, text="Base URL:").grid(row=4, column=0, sticky="w", pady=4)
+        ctk.CTkEntry(outer, textvariable=self.v_base).grid(row=4, column=1, sticky="ew", padx=(10, 0), pady=4)
 
-        ttk.Label(outer, text="Perintah CLI:").grid(row=5, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(outer, textvariable=self.v_command).grid(row=5, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        ctk.CTkLabel(outer, text="Perintah CLI:").grid(row=5, column=0, sticky="w", pady=4)
+        ctk.CTkEntry(outer, textvariable=self.v_command).grid(row=5, column=1, sticky="ew", padx=(10, 0), pady=4)
 
-        ttk.Label(outer, text="Nama Env (.env, opsional):").grid(row=6, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(outer, textvariable=self.v_key_env).grid(row=6, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
+        ctk.CTkLabel(outer, text="Nama Env (.env, opsional):").grid(row=6, column=0, sticky="w", pady=4)
+        ctk.CTkEntry(outer, textvariable=self.v_key_env).grid(row=6, column=1, sticky="ew", padx=(10, 0), pady=4)
 
-        ttk.Label(outer, text="API Key:").grid(row=7, column=0, sticky="w", pady=(8, 0))
-        key_row = ttk.Frame(outer)
-        key_row.grid(row=7, column=1, sticky="ew", padx=(8, 0), pady=(8, 0))
-        self.entry_key = ttk.Entry(key_row, textvariable=self.v_key, show="*")
+        ctk.CTkLabel(outer, text="API Key:").grid(row=7, column=0, sticky="w", pady=4)
+        key_row = ctk.CTkFrame(outer, fg_color="transparent")
+        key_row.grid(row=7, column=1, sticky="ew", padx=(10, 0), pady=4)
+        self.entry_key = ctk.CTkEntry(key_row, textvariable=self.v_key, show="*")
         self.entry_key.pack(side="left", fill="x", expand=True)
-        ttk.Checkbutton(
-            key_row, text="Tampilkan", variable=self.v_show_key, command=self._toggle_key
+        ctk.CTkCheckBox(
+            key_row, text="Tampilkan", variable=self.v_show_key, command=self._toggle_key, width=85
         ).pack(side="left", padx=(8, 0))
 
-        ttk.Label(outer, text="Jeda min antar pesan (detik):").grid(row=8, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(outer, textvariable=self.v_interval, width=8).grid(
-            row=8, column=1, sticky="w", padx=(8, 0), pady=(8, 0)
+        ctk.CTkLabel(outer, text="Jeda min antar pesan (dtk):").grid(row=8, column=0, sticky="w", pady=4)
+        ctk.CTkEntry(outer, textvariable=self.v_interval, width=90).grid(
+            row=8, column=1, sticky="w", padx=(10, 0), pady=4
         )
 
-        ttk.Label(outer, text="Timeout (detik):").grid(row=9, column=0, sticky="w", pady=(8, 0))
-        ttk.Entry(outer, textvariable=self.v_timeout, width=8).grid(
-            row=9, column=1, sticky="w", padx=(8, 0), pady=(8, 0)
+        ctk.CTkLabel(outer, text="Timeout (detik):").grid(row=9, column=0, sticky="w", pady=4)
+        ctk.CTkEntry(outer, textvariable=self.v_timeout, width=90).grid(
+            row=9, column=1, sticky="w", padx=(10, 0), pady=4
         )
 
-        ttk.Checkbutton(outer, text="Aktif", variable=self.v_enabled).grid(
-            row=10, column=0, columnspan=2, sticky="w", pady=(10, 0)
+        ctk.CTkSwitch(outer, text="Aktif", variable=self.v_enabled).grid(
+            row=10, column=0, columnspan=2, sticky="w", pady=(8, 4)
         )
 
-        buttons = ttk.Frame(outer)
-        buttons.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(12, 0))
-        ttk.Button(buttons, text="Simpan", command=self.save).pack(side="left")
-        ttk.Button(buttons, text="Batal", command=self.destroy).pack(side="left", padx=8)
-        ttk.Label(outer, textvariable=self.v_key_hint, foreground="#555555", wraplength=560).grid(
-            row=12, column=0, columnspan=2, sticky="w", pady=(8, 0)
+        buttons = ctk.CTkFrame(outer, fg_color="transparent")
+        buttons.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+        ctk.CTkButton(buttons, text="Simpan", width=110, command=self.save).pack(side="left")
+        ctk.CTkButton(buttons, text="Batal", width=90, fg_color="gray40", command=self.destroy).pack(
+            side="left", padx=8
         )
+
+        ctk.CTkLabel(
+            outer,
+            textvariable=self.v_key_hint,
+            text_color=("gray35", "gray70"),
+            wraplength=560,
+            justify="left",
+        ).grid(row=12, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
         self.v_key_env.trace_add("write", lambda *_: self._refresh_key_hint())
         self.v_type.trace_add("write", lambda *_: self._refresh_key_hint())
         self._refresh_key_hint()
@@ -730,7 +847,7 @@ class EngineEditDialog(tk.Toplevel):
                 f"{env_name} belum terisi di .env. Masukkan API Key di atas (atau kosongkan Nama Env untuk simpan langsung)."
             )
 
-    def on_preset(self, _event=None) -> None:
+    def on_preset(self, _choice=None) -> None:
         key = self.labels.get(self.v_preset_label.get(), "kustom")
         preset = engine.PRESETS.get(key, {})
         if not preset:
@@ -800,21 +917,16 @@ class EngineEditDialog(tk.Toplevel):
         self.destroy()
 
 
-class CheckDialog(tk.Toplevel):
+class CheckDialog(ctk.CTkToplevel):
     """System readiness inventory dialog."""
 
     def __init__(self, app) -> None:
         super().__init__(app.root)
         self.title("Cek sistem")
-        self.geometry("720x420")
+        self.geometry("740x440")
         self.transient(app.root)
-        outer = ttk.Frame(self, padding=12)
-        outer.pack(fill="both", expand=True)
-        self.text = tk.Text(outer, wrap="word", font=("Consolas", 9), state="disabled")
-        bar = ttk.Scrollbar(outer, orient="vertical", command=self.text.yview)
-        self.text.configure(yscrollcommand=bar.set)
-        self.text.pack(side="left", fill="both", expand=True)
-        bar.pack(side="right", fill="y")
+        self.text = ctk.CTkTextbox(self, wrap="word", font=("Consolas", 12), state="disabled")
+        self.text.pack(fill="both", expand=True, padx=14, pady=14)
         self.show("Memeriksa...")
         threading.Thread(target=self.work, daemon=True).start()
 
@@ -835,23 +947,26 @@ class CheckDialog(tk.Toplevel):
         lines.append("")
         lines.append("Catatan: ini hanya membaca pemasangan, login, dan server lokal.")
         lines.append("Tidak ada pesan berbayar yang dikirim saat pengecekan.")
-        self.after(0, lambda: self.show("\n".join(lines)))
+        try:
+            self.after(0, lambda: self.show("\n".join(lines)))
+        except (tk.TclError, RuntimeError):
+            pass
 
 
-class AccountDialog(tk.Toplevel):
+class AccountDialog(ctk.CTkToplevel):
     """Manage logged-in Telegram account: view info, verify session, logout/switch."""
 
     def __init__(self, app) -> None:
         super().__init__(app.root)
         self.app = app
         self.title("Kelola Akun Telegram")
-        self.geometry("500x330")
+        self.geometry("520x350")
         self.resizable(False, False)
         self.transient(app.root)
         self.grab_set()
 
-        outer = ttk.Frame(self, padding=14)
-        outer.pack(fill="both", expand=True)
+        outer = ctk.CTkFrame(self, fg_color="transparent")
+        outer.pack(fill="both", expand=True, padx=16, pady=16)
 
         self.v_state = tk.StringVar()
         self.v_name = tk.StringVar()
@@ -861,7 +976,7 @@ class AccountDialog(tk.Toplevel):
         self.v_session = tk.StringVar()
         self.v_note = tk.StringVar()
 
-        info = ttk.LabelFrame(outer, text="Status Akun", padding=10)
+        info = ctk.CTkFrame(outer, corner_radius=10)
         info.pack(fill="x")
         info.columnconfigure(1, weight=1)
 
@@ -874,25 +989,36 @@ class AccountDialog(tk.Toplevel):
             ("File Sesi:", self.v_session),
         ]
         for idx, (lbl, var) in enumerate(rows):
-            ttk.Label(info, text=lbl, width=12).grid(row=idx, column=0, sticky="w", pady=2)
-            label = ttk.Label(info, textvariable=var, font=("Segoe UI", 9, "bold" if idx == 0 else "normal"))
-            label.grid(row=idx, column=1, sticky="w", pady=2)
+            ctk.CTkLabel(info, text=lbl, width=95, anchor="w").grid(
+                row=idx, column=0, sticky="w", padx=(14, 6), pady=(10 if idx == 0 else 3, 10 if idx == 5 else 3)
+            )
+            label = ctk.CTkLabel(
+                info, textvariable=var, font=("Segoe UI", 12, "bold" if idx == 0 else "normal"), anchor="w"
+            )
+            label.grid(
+                row=idx, column=1, sticky="w", padx=(0, 14), pady=(10 if idx == 0 else 3, 10 if idx == 5 else 3)
+            )
             if idx == 0:
                 self.lbl_state = label
 
-        btns = ttk.Frame(outer)
-        btns.pack(fill="x", pady=(12, 0))
-        self.btn_login = ttk.Button(btns, text="Login Akun", command=self.do_login)
+        btns = ctk.CTkFrame(outer, fg_color="transparent")
+        btns.pack(fill="x", pady=(14, 0))
+        self.btn_login = ctk.CTkButton(btns, text="Login Akun", width=105, command=self.do_login)
         self.btn_login.pack(side="left")
-        self.btn_check = ttk.Button(btns, text="Cek Sesi", command=self.do_check)
-        self.btn_check.pack(side="left", padx=6)
-        self.btn_logout = ttk.Button(btns, text="Logout / Ganti Akun", command=self.do_logout)
-        self.btn_logout.pack(side="left")
-        ttk.Button(btns, text="Tutup", command=self.destroy).pack(side="right")
-
-        ttk.Label(outer, textvariable=self.v_note, foreground="#555555", wraplength=460).pack(
-            anchor="w", pady=(10, 0)
+        self.btn_check = ctk.CTkButton(
+            btns, text="Cek Sesi", width=90, fg_color="gray40", command=self.do_check
         )
+        self.btn_check.pack(side="left", padx=6)
+        self.btn_logout = ctk.CTkButton(
+            btns, text="Logout / Ganti Akun", width=145, fg_color="#a12622", hover_color="#7d1c19",
+            command=self.do_logout,
+        )
+        self.btn_logout.pack(side="left")
+        ctk.CTkButton(btns, text="Tutup", width=75, fg_color="gray40", command=self.destroy).pack(side="right")
+
+        ctk.CTkLabel(
+            outer, textvariable=self.v_note, text_color=("gray35", "gray70"), wraplength=480, justify="left"
+        ).pack(anchor="w", pady=(12, 0))
         self.refresh()
 
     def refresh(self) -> None:
@@ -900,7 +1026,7 @@ class AccountDialog(tk.Toplevel):
         bot_running = self.app.is_bot_running()
         if st["logged_in"]:
             self.v_state.set("Terhubung (sesi aktif)")
-            self.lbl_state.configure(foreground="#1a7f37")
+            self.lbl_state.configure(text_color="#3fb950")
             self.v_name.set(st["name"] or "(Klik 'Cek Sesi' untuk muat nama)")
             self.v_user.set(f"@{st['username']}" if st["username"] else "-")
             self.v_id.set(str(st["id"] or "-"))
@@ -921,7 +1047,7 @@ class AccountDialog(tk.Toplevel):
                 )
         else:
             self.v_state.set("Belum login")
-            self.lbl_state.configure(foreground="#b3261e")
+            self.lbl_state.configure(text_color="#f85149")
             self.v_name.set("-")
             self.v_user.set("-")
             self.v_id.set("-")
