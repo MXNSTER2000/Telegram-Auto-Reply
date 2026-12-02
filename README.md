@@ -67,17 +67,6 @@ Aplikasi auto-reply desktop untuk **Akun Personal Telegram (userbot)** dan **Bot
 - `engine.py` — Orkestrasi panggilan AI (API, lokal, CLI) beserta _fallback chain_.
 - `envutil.py` — Konstanta versi (`APP_VERSION`), deteksi path runtime/frozen (`app_base`), dan utilitas pembaca/penulis `.env`.
 - `config.example.json` & `.env.example` — Template konfigurasi bersih (disalin otomatis ke `config.json` saat pertama dijalankan).
-- `build_exe.ps1` — Skrip build PyInstaller (`--onedir`) untuk menghasilkan paket `.exe` *blank slate* siap upload ke GitHub Releases.
-
-## Build `.exe` untuk GitHub Releases
-
-Untuk membangun ulang paket `.exe` Windows yang bersih (*blank slate*, tanpa `.env`, `config.json`, `accounts.json`, sesi, maupun `chats.db` lokal):
-
-```powershell
-.\build_exe.ps1
-```
-
-Versi otomatis mengikuti `APP_VERSION` di `envutil.py` (atau tentukan manual dengan `-Version 1.0.0`). Hasilnya tersimpan di `dist\TelegramAutoReply-v1.0.0-windows-x64.zip`.
 
 ## Lisensi
 

@@ -40,6 +40,7 @@ desktop.ini
 build/
 dist/
 *.spec
+build_exe.ps1
 
 # Test File
 tests/
