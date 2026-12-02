@@ -186,6 +186,11 @@ class App:
         self._stopping = False
         self._loading_settings = False
         self._loading_rule = False
+        self._hist_sig = None
+        self._hist_msg_sig = None
+        self._loaded_notes_chat: tuple[str, int] | None = None
+        self._suppress_hist_select = False
+        self._hist_search_after = None
         self.bot_proc: subprocess.Popen | None = None
         self.login_proc: subprocess.Popen | None = None
 
@@ -207,6 +212,7 @@ class App:
         self.refresh_account()
         self.refresh_status()
         self.tail_log()
+        self.poll_history()
 
     def build(self) -> None:
         self.root.grid_columnconfigure(1, weight=1)
@@ -370,7 +376,7 @@ class App:
                     hover_color=("gray82", "gray26"),
                 )
         if key == "history":
-            self.refresh_history()
+            self.refresh_history(force=True)
 
     def _on_theme_change(self, theme: str) -> None:
         ctk.set_appearance_mode(theme)
@@ -455,8 +461,8 @@ class App:
 
     def _build_history_page(self, tab: ctk.CTkFrame) -> None:
         self._selected_chat: tuple[str, int] | None = None
-        tab.grid_columnconfigure(0, weight=2)
-        tab.grid_columnconfigure(1, weight=3)
+        tab.grid_columnconfigure(0, weight=4, minsize=360)
+        tab.grid_columnconfigure(1, weight=5, minsize=380)
         tab.grid_rowconfigure(0, weight=1)
 
         left = ctk.CTkFrame(tab, corner_radius=10)
@@ -471,16 +477,20 @@ class App:
             top_l,
             variable=self.v_hist_filter,
             values=HISTORY_FILTERS,
-            width=125,
-            command=lambda _v: self.refresh_history(),
+            width=110,
+            command=lambda _v: self.refresh_history(force=True),
         ).pack(side="left")
+        ctk.CTkButton(
+            top_l, text="Segarkan", width=76, fg_color="gray40",
+            command=lambda: self.refresh_history(force=True),
+        ).pack(side="right")
         self.v_hist_search = tk.StringVar(value="")
-        ent_s = ctk.CTkEntry(top_l, textvariable=self.v_hist_search, placeholder_text="Cari nama / ID...")
-        ent_s.pack(side="left", fill="x", expand=True, padx=6)
-        ent_s.bind("<Return>", lambda _e: self.refresh_history())
-        ctk.CTkButton(top_l, text="Segarkan", width=75, fg_color="gray40", command=self.refresh_history).pack(
-            side="right"
+        ent_s = ctk.CTkEntry(
+            top_l, textvariable=self.v_hist_search, width=80, placeholder_text="Cari nama / ID..."
         )
+        ent_s.pack(side="left", fill="x", expand=True, padx=6)
+        ent_s.bind("<Return>", lambda _e: self.refresh_history(force=True))
+        ent_s.bind("<KeyRelease>", self._on_hist_search_key)
 
         tree_wrap = ctk.CTkFrame(left, fg_color="transparent")
         tree_wrap.pack(fill="both", expand=True, padx=10)
@@ -497,11 +507,11 @@ class App:
         self.hist_tree.heading("status", text="Status")
         self.hist_tree.heading("count", text="Jml")
         self.hist_tree.heading("last", text="Terakhir")
-        self.hist_tree.column("account", width=85, anchor="w")
-        self.hist_tree.column("contact", width=120, anchor="w")
-        self.hist_tree.column("status", width=75, anchor="center")
-        self.hist_tree.column("count", width=38, anchor="center", stretch=False)
-        self.hist_tree.column("last", width=105, anchor="w")
+        self.hist_tree.column("account", width=72, minwidth=50, anchor="w")
+        self.hist_tree.column("contact", width=110, minwidth=75, anchor="w")
+        self.hist_tree.column("status", width=68, minwidth=50, anchor="center")
+        self.hist_tree.column("count", width=34, minwidth=28, anchor="center", stretch=False)
+        self.hist_tree.column("last", width=80, minwidth=68, anchor="w", stretch=False)
         sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.hist_tree.yview)
         self.hist_tree.configure(yscrollcommand=sb.set)
         self.hist_tree.pack(side="left", fill="both", expand=True)
@@ -513,14 +523,16 @@ class App:
         self.v_hist_summary = tk.StringVar(value="Belum ada riwayat chat.")
         ctk.CTkLabel(
             bot_l, textvariable=self.v_hist_summary, text_color=("gray35", "gray70"), anchor="w"
-        ).pack(side="left", fill="x", expand=True)
+        ).pack(fill="x", pady=(0, 6))
+        bot_btns = ctk.CTkFrame(bot_l, fg_color="transparent")
+        bot_btns.pack(fill="x")
         ctk.CTkButton(
-            bot_l, text="Hapus", width=65, fg_color="#a12622", hover_color="#7d1c19",
+            bot_btns, text="Hapus Semua", width=98, fg_color="gray40", command=self._hist_delete_all
+        ).pack(side="left")
+        ctk.CTkButton(
+            bot_btns, text="Hapus", width=72, fg_color="#a12622", hover_color="#7d1c19",
             command=self._hist_delete_contact,
         ).pack(side="right")
-        ctk.CTkButton(
-            bot_l, text="Hapus Semua", width=95, fg_color="gray40", command=self._hist_delete_all
-        ).pack(side="right", padx=(0, 6))
 
         # Right pane: conversation + contact memory notes
         right.grid_columnconfigure(0, weight=1)
@@ -569,62 +581,105 @@ class App:
         sess, cid_str = iid.rsplit(":", 1)
         return sess, int(cid_str)
 
-    def refresh_history(self) -> None:
-        contacts = memory.list_contacts(
-            filter_mode=self.v_hist_filter.get(),
-            search=self.v_hist_search.get(),
+    def _on_hist_search_key(self, _event=None) -> None:
+        if self._hist_search_after is not None:
+            try:
+                self.root.after_cancel(self._hist_search_after)
+            except Exception:
+                pass
+        self._hist_search_after = self.root.after(300, lambda: self.refresh_history(force=False))
+
+    def poll_history(self) -> None:
+        if self.active_page == "history":
+            self.refresh_history(force=False)
+        self.root.after(1500, self.poll_history)
+
+    def refresh_history(self, force: bool = True) -> None:
+        f_mode = self.v_hist_filter.get()
+        q = self.v_hist_search.get()
+        contacts = memory.list_contacts(filter_mode=f_mode, search=q)
+        sig = (
+            f_mode,
+            q,
+            tuple(
+                (
+                    row.get("account_session") or "autoreply",
+                    row["chat_id"],
+                    row.get("label") or "",
+                    row.get("last_status") or "",
+                    bool(row.get("needs_attention")),
+                    int(row.get("message_count") or 0),
+                    row.get("last_message_at") or "",
+                    row.get("notes") or "",
+                )
+                for row in contacts
+            ),
         )
+        if not force and sig == self._hist_sig:
+            return
+        self._hist_sig = sig
+
         prev = self._selected_chat
-        self.hist_tree.delete(*self.hist_tree.get_children())
-        need_attn = 0
-        for row in contacts:
-            cid = row["chat_id"]
-            sess = row.get("account_session") or "autoreply"
-            if row["needs_attention"]:
-                need_attn += 1
-            status_map = {
-                "AI": "✓ AI",
-                "PREMADE": "✓ Premade",
-                "CADANGAN": "⚠ Cadangan",
-                "GAGAL": "✗ Gagal",
-                "LEWATI": "• Lewati",
-            }
-            st_lbl = status_map.get(row["last_status"], row["last_status"] or "-")
-            if row["needs_attention"] and row["last_status"] in ("AI", "PREMADE"):
-                st_lbl = "⚠ Cek"
-            last_short = (row["last_message_at"] or "")[5:16]
-            self.hist_tree.insert(
-                "",
-                "end",
-                iid=f"{sess}:{cid}",
-                values=(sess, row["label"] or str(cid), st_lbl, row["message_count"], last_short),
+        self._suppress_hist_select = True
+        try:
+            self.hist_tree.delete(*self.hist_tree.get_children())
+            need_attn = 0
+            for row in contacts:
+                cid = row["chat_id"]
+                sess = row.get("account_session") or "autoreply"
+                if row["needs_attention"]:
+                    need_attn += 1
+                status_map = {
+                    "AI": "✓ AI",
+                    "PREMADE": "✓ Premade",
+                    "CADANGAN": "⚠ Cadangan",
+                    "GAGAL": "✗ Gagal",
+                    "LEWATI": "• Lewati",
+                }
+                st_lbl = status_map.get(row["last_status"], row["last_status"] or "-")
+                if row["needs_attention"] and row["last_status"] in ("AI", "PREMADE"):
+                    st_lbl = "⚠ Cek"
+                last_short = (row["last_message_at"] or "")[5:16]
+                self.hist_tree.insert(
+                    "",
+                    "end",
+                    iid=f"{sess}:{cid}",
+                    values=(sess, row["label"] or str(cid), st_lbl, row["message_count"], last_short),
+                )
+            self.v_hist_summary.set(
+                f"Total: {len(contacts)} kontak  |  Perlu dicek: {need_attn}"
             )
-        self.v_hist_summary.set(
-            f"Total: {len(contacts)} kontak  |  Perlu dicek: {need_attn}"
-        )
-        rows = self.hist_tree.get_children()
-        if rows:
-            prev_iid = f"{prev[0]}:{prev[1]}" if prev is not None else None
-            iid = prev_iid if prev_iid in rows else rows[0]
-            self.hist_tree.selection_set(iid)
-            self.hist_tree.focus(iid)
-            sess, cid = self._parse_hist_iid(iid)
-            self._load_hist_chat(sess, cid)
-        else:
-            self._selected_chat = None
-            self.v_hist_header.set("Belum ada riwayat chat")
-            self.txt_hist_chat.configure(state="normal")
-            self.txt_hist_chat.delete("1.0", "end")
-            self.txt_hist_chat.configure(state="disabled")
-            self.txt_hist_notes.delete("1.0", "end")
+            rows = self.hist_tree.get_children()
+            if rows:
+                prev_iid = f"{prev[0]}:{prev[1]}" if prev is not None else None
+                iid = prev_iid if prev_iid in rows else rows[0]
+                self.hist_tree.selection_set(iid)
+                self.hist_tree.focus(iid)
+                sess, cid = self._parse_hist_iid(iid)
+                self._load_hist_chat(sess, cid)
+            else:
+                self._selected_chat = None
+                self._loaded_notes_chat = None
+                self._loaded_notes_text = ""
+                self._hist_msg_sig = None
+                self.v_hist_header.set("Belum ada riwayat chat")
+                self.txt_hist_chat.configure(state="normal")
+                self.txt_hist_chat.delete("1.0", "end")
+                self.txt_hist_chat.configure(state="disabled")
+                self.txt_hist_notes.delete("1.0", "end")
+        finally:
+            self._suppress_hist_select = False
 
     def _on_hist_select(self, _event=None) -> None:
+        if self._suppress_hist_select:
+            return
         sel = self.hist_tree.selection()
         if sel:
             sess, cid = self._parse_hist_iid(sel[0])
             self._load_hist_chat(sess, cid)
 
     def _load_hist_chat(self, account_session: str, chat_id: int) -> None:
+        switching = (account_session, chat_id) != self._loaded_notes_chat
         self._selected_chat = (account_session, chat_id)
         contacts = memory.list_contacts(account_session=account_session)
         info = next((c for c in contacts if c["chat_id"] == chat_id), None)
@@ -632,27 +687,47 @@ class App:
         self.v_hist_header.set(f"{label}  (ID: {chat_id}  |  Akun: {account_session})")
 
         msgs = memory.get_chat_messages(chat_id, account_session=account_session)
-        self.txt_hist_chat.configure(state="normal")
-        self.txt_hist_chat.delete("1.0", "end")
-        for m in msgs:
-            ts = (m["created_at"] or "")[5:16]
-            if m["role"] == "user":
-                self.txt_hist_chat.insert("end", f"[{ts}] MASUK: ", "msg_user")
-                self.txt_hist_chat.insert("end", f"{m['content']}\n")
-                if m["reply_kind"] == "LEWATI":
-                    self.txt_hist_chat.insert("end", "   ↳ (Dilewati: tidak cocok aturan)\n\n", "msg_meta")
+        msg_sig = (
+            account_session,
+            chat_id,
+            len(msgs),
+            msgs[-1]["id"] if msgs else 0,
+            msgs[-1]["created_at"] if msgs else "",
+        )
+        if switching or msg_sig != self._hist_msg_sig:
+            self._hist_msg_sig = msg_sig
+            y_first, y_last = self.txt_hist_chat._textbox.yview()
+            at_bottom = switching or y_last >= 0.98
+            self.txt_hist_chat.configure(state="normal")
+            self.txt_hist_chat.delete("1.0", "end")
+            for m in msgs:
+                ts = (m["created_at"] or "")[5:16]
+                if m["role"] == "user":
+                    self.txt_hist_chat.insert("end", f"[{ts}] MASUK: ", "msg_user")
+                    self.txt_hist_chat.insert("end", f"{m['content']}\n")
+                    if m["reply_kind"] == "LEWATI":
+                        self.txt_hist_chat.insert("end", "   ↳ (Dilewati: tidak cocok aturan)\n\n", "msg_meta")
+                else:
+                    kind = m["reply_kind"] or "BOT"
+                    src = f" - {m['source']}" if m["source"] else ""
+                    tag = "msg_warn" if kind in ("CADANGAN", "GAGAL") else "msg_bot"
+                    self.txt_hist_chat.insert("end", f"[{ts}] BOT [{kind}{src}]: ", tag)
+                    self.txt_hist_chat.insert("end", f"{m['content']}\n\n")
+            self.txt_hist_chat.configure(state="disabled")
+            if at_bottom:
+                self.txt_hist_chat.see("end")
             else:
-                kind = m["reply_kind"] or "BOT"
-                src = f" - {m['source']}" if m["source"] else ""
-                tag = "msg_warn" if kind in ("CADANGAN", "GAGAL") else "msg_bot"
-                self.txt_hist_chat.insert("end", f"[{ts}] BOT [{kind}{src}]: ", tag)
-                self.txt_hist_chat.insert("end", f"{m['content']}\n\n")
-        self.txt_hist_chat.configure(state="disabled")
-        self.txt_hist_chat.see("end")
+                self.txt_hist_chat._textbox.yview_moveto(y_first)
 
-        self.txt_hist_notes.delete("1.0", "end")
-        if info and info.get("notes"):
-            self.txt_hist_notes.insert("1.0", info["notes"])
+        notes_val = (info.get("notes") or "") if info else ""
+        loaded_prev = getattr(self, "_loaded_notes_text", "")
+        cur_editor = self.txt_hist_notes.get("1.0", "end").strip()
+        if switching or (cur_editor == loaded_prev.strip() and notes_val != loaded_prev):
+            self.txt_hist_notes.delete("1.0", "end")
+            if notes_val:
+                self.txt_hist_notes.insert("1.0", notes_val)
+            self._loaded_notes_text = notes_val
+        self._loaded_notes_chat = (account_session, chat_id)
 
     def _hist_save_notes(self) -> None:
         if self._selected_chat is None:
@@ -660,6 +735,8 @@ class App:
         sess, cid = self._selected_chat
         notes = self.txt_hist_notes.get("1.0", "end").strip()
         memory.set_contact_notes(cid, notes, account_session=sess)
+        self._loaded_notes_text = notes
+        self._hist_sig = None
         self.flash("Catatan memori kontak disimpan.")
 
     def _hist_mark_done(self) -> None:
