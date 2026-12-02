@@ -17,7 +17,7 @@ import accounts
 import engine
 import memory
 import skills
-from envutil import app_base, as_int, env, load_env, setup_console
+from envutil import APP_VERSION, app_base, as_int, env, load_env, setup_console
 
 BASE = app_base(__file__)
 CONFIG_PATH = BASE / "config.json"
@@ -414,6 +414,7 @@ async def run_bot() -> None:
         enabled = [r.get("name") for r in config.get("rules", []) if r.get("enabled", True)]
         labels = {"premade": "Premade saja", "ai": "AI saja", "both": "Premade + AI"}
         mode = str(config.get("reply_mode") or "both").strip().lower()
+        logger.info("Telegram Auto Reply v%s dimulai.", APP_VERSION)
         logger.info("Mode balasan global: %s. Akun aktif: %d (%s).",
                     labels.get(mode, mode), len(active_accs),
                     ", ".join(a["session_name"] for a in active_accs))

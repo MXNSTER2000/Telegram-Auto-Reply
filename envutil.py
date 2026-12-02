@@ -2,6 +2,8 @@ import os
 import sys
 from pathlib import Path
 
+APP_VERSION = "1.0.0"
+
 
 def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))

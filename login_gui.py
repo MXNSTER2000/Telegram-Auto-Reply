@@ -24,7 +24,7 @@ from pyrogram.errors import (
 )
 
 import accounts
-from envutil import app_base, env, is_frozen, load_env, set_env_values
+from envutil import APP_VERSION, app_base, env, is_frozen, load_env, set_env_values
 
 BASE = app_base(__file__)
 CONFIG_PATH = BASE / "config.json"
@@ -81,7 +81,7 @@ class LoginApp:
         ctk.set_appearance_mode(get_theme())
         ctk.set_default_color_theme("blue")
 
-        root.title("Login Telegram - Auto Reply")
+        root.title(f"Login Telegram - Auto Reply v{APP_VERSION}")
         root.geometry("500x475")
         root.resizable(False, False)
 

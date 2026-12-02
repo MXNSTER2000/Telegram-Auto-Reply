@@ -12,7 +12,7 @@ import customtkinter as ctk
 import autoreply
 import engine
 import memory
-from envutil import app_base, is_frozen
+from envutil import APP_VERSION, app_base, is_frozen
 from dialogs import (
     AIDialog,
     AIPromptPanel,
@@ -195,7 +195,7 @@ class App:
         ctk.set_appearance_mode(theme)
         ctk.set_default_color_theme("blue")
 
-        root.title("Telegram Auto Reply")
+        root.title(f"Telegram Auto Reply v{APP_VERSION}")
         root.geometry("1120x740")
         root.minsize(920, 640)
         root.bind("<Control-s>", self._on_ctrl_s)
@@ -242,9 +242,13 @@ class App:
             brand, text="Telegram Auto Reply", font=("Segoe UI", 17, "bold"), anchor="w"
         ).pack(anchor="w")
         ctk.CTkLabel(
-            brand, text="Userbot & AI Assistant", font=("Segoe UI", 11),
+            brand, text="Userbot, Bot & AI Assistant", font=("Segoe UI", 11),
             text_color=("gray40", "gray65"), anchor="w"
         ).pack(anchor="w")
+        ctk.CTkLabel(
+            brand, text=f"Versi {APP_VERSION}", font=("Segoe UI", 10),
+            text_color=("gray45", "gray60"), anchor="w"
+        ).pack(anchor="w", pady=(1, 0))
 
         # Status & Control Card
         bot_card = ctk.CTkFrame(sidebar, corner_radius=10)

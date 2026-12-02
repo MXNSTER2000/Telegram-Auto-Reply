@@ -1,9 +1,18 @@
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+
+if (-not $Version) {
+    $EnvUtil = Get-Content (Join-Path $PSScriptRoot "envutil.py") -Raw
+    if ($EnvUtil -match 'APP_VERSION\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        $Version = "1.0.0"
+    }
+}
 
 $Py = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 $Pip = Join-Path $PSScriptRoot ".venv\Scripts\pip.exe"
