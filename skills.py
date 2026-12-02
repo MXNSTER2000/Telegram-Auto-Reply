@@ -21,6 +21,7 @@ def parse_skill_markdown(text: str, fallback_name: str) -> dict:
         "enabled": True,
         "triggers": [],
         "always_on": False,
+        "accounts": [],
         "body": text.strip(),
     }
     stripped = text.lstrip("\ufeff")
@@ -50,6 +51,8 @@ def parse_skill_markdown(text: str, fallback_name: str) -> dict:
             meta["always_on"] = _parse_bool(value, False)
         elif key == "triggers":
             meta["triggers"] = [t.strip() for t in value.split(",") if t.strip()]
+        elif key == "accounts":
+            meta["accounts"] = [a.strip() for a in value.split(",") if a.strip()]
 
     meta["body"] = "\n".join(lines[end_idx + 1 :]).strip()
     return meta
@@ -74,11 +77,25 @@ def load_skills(skills_dir: Path | None = None) -> list[dict]:
     return items
 
 
-def pick_skills(text: str, skills_dir: Path | None = None) -> list[dict]:
-    """Return enabled skills that are always_on or whose triggers match text."""
+def skill_applies_to(skill: dict, account_session: str | None = None) -> bool:
+    """Return True if the skill applies to all accounts or to the given account_session."""
+    allowed = [a.strip() for a in (skill.get("accounts") or []) if a.strip()]
+    if not account_session or not allowed:
+        return True
+    return account_session in allowed
+
+
+def pick_skills(
+    text: str,
+    skills_dir: Path | None = None,
+    account_session: str | None = None,
+) -> list[dict]:
+    """Return enabled skills that apply to account_session and match text (or always_on)."""
     matched: list[dict] = []
     for skill in load_skills(skills_dir):
         if not skill.get("enabled", True) or not skill.get("body"):
+            continue
+        if not skill_applies_to(skill, account_session):
             continue
         if skill.get("always_on"):
             matched.append(skill)
@@ -103,6 +120,7 @@ def save_skill(
     always_on: bool,
     body: str,
     skills_dir: Path | None = None,
+    accounts: list[str] | None = None,
 ) -> Path:
     """Write a skill markdown file with frontmatter into skills_dir."""
     target = skills_dir or SKILLS_DIR
@@ -110,12 +128,15 @@ def save_skill(
     clean_slug = slugify_name(slug or name)
     path = target / f"{clean_slug}.md"
     triggers_line = ", ".join(t.strip() for t in triggers if t.strip())
+    accounts_list = [a.strip() for a in (accounts or []) if a.strip()]
+    accounts_line = f"accounts: {', '.join(accounts_list)}\n" if accounts_list else ""
     content = (
         "---\n"
         f"name: {name.strip() or clean_slug}\n"
         f"enabled: {'true' if enabled else 'false'}\n"
         f"triggers: {triggers_line}\n"
         f"always_on: {'true' if always_on else 'false'}\n"
+        f"{accounts_line}"
         "---\n"
         f"{body.strip()}\n"
     )

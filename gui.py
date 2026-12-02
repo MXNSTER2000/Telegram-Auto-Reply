@@ -448,7 +448,7 @@ class App:
         self._configure_log_tags()
 
     def _build_history_page(self, tab: ctk.CTkFrame) -> None:
-        self._selected_chat_id: int | None = None
+        self._selected_chat: tuple[str, int] | None = None
         tab.grid_columnconfigure(0, weight=2)
         tab.grid_columnconfigure(1, weight=3)
         tab.grid_rowconfigure(0, weight=1)
@@ -481,19 +481,21 @@ class App:
         style_treeview(tree_wrap)
         self.hist_tree = ttk.Treeview(
             tree_wrap,
-            columns=("contact", "status", "count", "last"),
+            columns=("account", "contact", "status", "count", "last"),
             show="headings",
             height=12,
             style="Modern.Treeview",
         )
+        self.hist_tree.heading("account", text="Akun")
         self.hist_tree.heading("contact", text="Kontak")
         self.hist_tree.heading("status", text="Status")
         self.hist_tree.heading("count", text="Jml")
         self.hist_tree.heading("last", text="Terakhir")
-        self.hist_tree.column("contact", width=135, anchor="w")
-        self.hist_tree.column("status", width=80, anchor="center")
-        self.hist_tree.column("count", width=40, anchor="center", stretch=False)
-        self.hist_tree.column("last", width=115, anchor="w")
+        self.hist_tree.column("account", width=85, anchor="w")
+        self.hist_tree.column("contact", width=120, anchor="w")
+        self.hist_tree.column("status", width=75, anchor="center")
+        self.hist_tree.column("count", width=38, anchor="center", stretch=False)
+        self.hist_tree.column("last", width=105, anchor="w")
         sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.hist_tree.yview)
         self.hist_tree.configure(yscrollcommand=sb.set)
         self.hist_tree.pack(side="left", fill="both", expand=True)
@@ -556,16 +558,22 @@ class App:
         ).grid(row=1, column=1, sticky="s", padx=(0, 10), pady=(0, 10))
         self._configure_log_tags()
 
+    @staticmethod
+    def _parse_hist_iid(iid: str) -> tuple[str, int]:
+        sess, cid_str = iid.rsplit(":", 1)
+        return sess, int(cid_str)
+
     def refresh_history(self) -> None:
         contacts = memory.list_contacts(
             filter_mode=self.v_hist_filter.get(),
             search=self.v_hist_search.get(),
         )
-        prev = self._selected_chat_id
+        prev = self._selected_chat
         self.hist_tree.delete(*self.hist_tree.get_children())
         need_attn = 0
         for row in contacts:
             cid = row["chat_id"]
+            sess = row.get("account_session") or "autoreply"
             if row["needs_attention"]:
                 need_attn += 1
             status_map = {
@@ -582,20 +590,22 @@ class App:
             self.hist_tree.insert(
                 "",
                 "end",
-                iid=str(cid),
-                values=(row["label"] or str(cid), st_lbl, row["message_count"], last_short),
+                iid=f"{sess}:{cid}",
+                values=(sess, row["label"] or str(cid), st_lbl, row["message_count"], last_short),
             )
         self.v_hist_summary.set(
             f"Total: {len(contacts)} kontak  |  Perlu dicek: {need_attn}"
         )
         rows = self.hist_tree.get_children()
         if rows:
-            iid = str(prev) if prev is not None and str(prev) in rows else rows[0]
+            prev_iid = f"{prev[0]}:{prev[1]}" if prev is not None else None
+            iid = prev_iid if prev_iid in rows else rows[0]
             self.hist_tree.selection_set(iid)
             self.hist_tree.focus(iid)
-            self._load_hist_chat(int(iid))
+            sess, cid = self._parse_hist_iid(iid)
+            self._load_hist_chat(sess, cid)
         else:
-            self._selected_chat_id = None
+            self._selected_chat = None
             self.v_hist_header.set("Belum ada riwayat chat")
             self.txt_hist_chat.configure(state="normal")
             self.txt_hist_chat.delete("1.0", "end")
@@ -605,16 +615,17 @@ class App:
     def _on_hist_select(self, _event=None) -> None:
         sel = self.hist_tree.selection()
         if sel:
-            self._load_hist_chat(int(sel[0]))
+            sess, cid = self._parse_hist_iid(sel[0])
+            self._load_hist_chat(sess, cid)
 
-    def _load_hist_chat(self, chat_id: int) -> None:
-        self._selected_chat_id = chat_id
-        contacts = memory.list_contacts()
+    def _load_hist_chat(self, account_session: str, chat_id: int) -> None:
+        self._selected_chat = (account_session, chat_id)
+        contacts = memory.list_contacts(account_session=account_session)
         info = next((c for c in contacts if c["chat_id"] == chat_id), None)
         label = info["label"] if info else str(chat_id)
-        self.v_hist_header.set(f"{label}  (ID: {chat_id})")
+        self.v_hist_header.set(f"{label}  (ID: {chat_id}  |  Akun: {account_session})")
 
-        msgs = memory.get_chat_messages(chat_id)
+        msgs = memory.get_chat_messages(chat_id, account_session=account_session)
         self.txt_hist_chat.configure(state="normal")
         self.txt_hist_chat.delete("1.0", "end")
         for m in msgs:
@@ -638,42 +649,45 @@ class App:
             self.txt_hist_notes.insert("1.0", info["notes"])
 
     def _hist_save_notes(self) -> None:
-        if self._selected_chat_id is None:
+        if self._selected_chat is None:
             return
+        sess, cid = self._selected_chat
         notes = self.txt_hist_notes.get("1.0", "end").strip()
-        memory.set_contact_notes(self._selected_chat_id, notes)
+        memory.set_contact_notes(cid, notes, account_session=sess)
         self.flash("Catatan memori kontak disimpan.")
 
     def _hist_mark_done(self) -> None:
-        if self._selected_chat_id is None:
+        if self._selected_chat is None:
             return
-        memory.set_needs_attention(self._selected_chat_id, False)
+        sess, cid = self._selected_chat
+        memory.set_needs_attention(cid, False, account_session=sess)
         self.refresh_history()
         self.flash("Kontak ditandai selesai.")
 
     def _hist_clear_chat(self) -> None:
-        if self._selected_chat_id is None:
+        if self._selected_chat is None:
             return
+        sess, cid = self._selected_chat
         if not messagebox.askyesno(
             "Reset Memori AI",
             "Hapus riwayat percakapan kontak ini? (Catatan kontak tetap disimpan)",
         ):
             return
-        memory.clear_chat_history(self._selected_chat_id, keep_notes=True)
+        memory.clear_chat_history(cid, keep_notes=True, account_session=sess)
         self.refresh_history()
         self.flash("Riwayat percakapan kontak dihapus.")
 
     def _hist_delete_contact(self) -> None:
-        if self._selected_chat_id is None:
+        if self._selected_chat is None:
             return
-        cid = self._selected_chat_id
+        sess, cid = self._selected_chat
         if not messagebox.askyesno(
             "Hapus Kontak",
             "Hapus kontak ini beserta seluruh riwayat & catatannya dari daftar?",
         ):
             return
-        memory.clear_chat_history(cid, keep_notes=False)
-        self._selected_chat_id = None
+        memory.clear_chat_history(cid, keep_notes=False, account_session=sess)
+        self._selected_chat = None
         self.refresh_history()
         self.flash("Kontak dihapus dari daftar.")
 
@@ -687,15 +701,19 @@ class App:
         ):
             return
         for row in contacts:
-            memory.clear_chat_history(row["chat_id"], keep_notes=False)
-        self._selected_chat_id = None
+            memory.clear_chat_history(
+                row["chat_id"],
+                keep_notes=False,
+                account_session=row.get("account_session") or "autoreply",
+            )
+        self._selected_chat = None
         self.refresh_history()
         self.flash("Semua riwayat kontak dihapus.")
 
     def _hist_add_blacklist(self) -> None:
-        if self._selected_chat_id is None:
+        if self._selected_chat is None:
             return
-        cid = self._selected_chat_id
+        _sess, cid = self._selected_chat
         bl = list(self.cfg.get("blacklist_user_ids") or [])
         if cid in bl:
             messagebox.showinfo("Sudah di Blacklist", f"ID {cid} sudah ada di blacklist.")
@@ -1095,11 +1113,17 @@ class App:
 
     def refresh_account(self) -> None:
         st = get_account_status(self.cfg)
-        if st["logged_in"]:
+        total = st.get("total_count", 0)
+        active = st.get("active_count", 0)
+        if total > 0:
             name = st["name"] or (f"@{st['username']}" if st["username"] else st["phone"]) or st["session_name"]
             display = f"{st['name']} (@{st['username']})" if (st["username"] and st["name"]) else name
+            if total > 1:
+                display = f"{display} (+{total - 1}, {active} aktif)"
+            elif active == 0:
+                display = f"{display} (nonaktif)"
             self.v_account.set(display)
-            self.lbl_account.configure(text_color="#3fb950")
+            self.lbl_account.configure(text_color="#3fb950" if active > 0 else "#d29922")
             self.btn_account.configure(text="Kelola Akun...")
         else:
             self.v_account.set("Belum login")
@@ -1108,15 +1132,16 @@ class App:
 
     def open_account(self) -> None:
         st = get_account_status(self.cfg)
-        if st["logged_in"]:
+        if st.get("total_count", 0) > 0 or st["logged_in"]:
             AccountDialog(self)
         else:
             self.open_login_window()
 
-    def open_login_window(self) -> None:
+    def open_login_window(self, session_name: str | None = None) -> None:
         if self.login_proc is not None and self.login_proc.poll() is None:
             messagebox.showinfo("Login aktif", "Jendela login Telegram sudah terbuka.")
             return
+        self._pending_login_session = session_name
         if self.is_bot_running():
             if not messagebox.askyesno(
                 "Bot sedang berjalan",
@@ -1131,7 +1156,11 @@ class App:
         pythonw = Path(sys.executable).with_name("pythonw.exe")
         exe = str(pythonw if pythonw.exists() else sys.executable)
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        self.login_proc = subprocess.Popen([exe, "login_gui.py"], cwd=str(BASE), creationflags=flags)
+        cmd = [exe, "login_gui.py"]
+        sess = getattr(self, "_pending_login_session", None)
+        if sess:
+            cmd.extend(["--session", sess])
+        self.login_proc = subprocess.Popen(cmd, cwd=str(BASE), creationflags=flags)
         self.root.after(500, self._poll_login)
 
     def _poll_login(self) -> None:
@@ -1413,6 +1442,12 @@ class App:
             messagebox.showerror(
                 "Belum login",
                 "API_ID / API_HASH di .env belum diisi. Klik 'Login Telegram...' dulu.",
+            )
+            return
+        if st.get("total_count", 0) > 0 and st.get("active_count", 0) == 0:
+            messagebox.showerror(
+                "Semua akun nonaktif",
+                "Aktifkan minimal satu akun di 'Kelola Akun...' sebelum menyalakan bot.",
             )
             return
         if not st["has_session"]:

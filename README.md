@@ -8,7 +8,8 @@ Aplikasi auto-reply untuk akun Telegram pribadi (userbot) berbasis Python (`kuri
 - **Selector Sumber AI & Fallback Chain**: Mendukung API OpenAI-compatible (Groq, OpenRouter, Gemini, DeepSeek, OpenAI, Cerebras, Mistral, Kustom), server lokal (Ollama, LM Studio), serta CLI (`claude`, `codex`, `gemini`, `copilot`, `opencode`).
 - **Editor Pre-Prompt & Konteks Usaha**: Template pre-prompt siap pakai, info usaha/FAQ, parameter (`temperature`, `max_tokens`, `history_messages`), serta tombol uji langsung.
 - **Kontrol Anti-Spam**: *Cooldown* per chat, jeda acak sebelum mengirim, filter grup/bot/pesan servis, dan *blacklist* ID user.
-- **Persistent Memory & Riwayat Chat (`chats.db`)**: Menyimpan riwayat percakapan & catatan per kontak di SQLite lokal agar AI tetap ingat setelah restart, lengkap dengan halaman **Riwayat Chat** untuk melihat siapa saja yang chat saat Anda pergi.
+- **Multi-Akun Telegram**: Tambahkan dan jalankan beberapa akun Telegram sekaligus secara bersamaan (*concurrent*) dengan **1 AI pool** yang sama, namun tiap akun bisa memiliki **Role / Pre-Prompt**, **Info Usaha**, dan **Mode Balasan** khusus serta riwayat chat terisolasi per akun.
+- **Persistent Memory & Riwayat Chat (`chats.db`)**: Menyimpan riwayat percakapan & catatan per kontak (dipisah per akun) di SQLite lokal agar AI tetap ingat setelah restart, lengkap dengan halaman **Riwayat Chat** untuk melihat siapa saja yang chat saat Anda pergi.
 - **Prompt Skills (`skills/*.md`)**: Modul pengetahuan topik berbasis Markdown yang hanya disuntikkan ke AI saat kata kunci pemicunya relevan (hemat token).
 - **Log Terstruktur**: Menampilkan alur `[MASUK]`, `[ATURAN]`, `[AI TRY/OK/FAIL/FALLBACK]`, `[KELUAR]`, `[TERKIRIM]`, `[LEWATI]`, dan `[GAGAL]` dengan pewarnaan & toggle *Auto-scroll*.
 
@@ -18,7 +19,8 @@ Aplikasi auto-reply untuk akun Telegram pribadi (userbot) berbasis Python (`kuri
 - `login.bat` — Setup kredensial & login Telegram lewat terminal (`login.py`).
 - `gui.py` & `dialogs.py` — Antarmuka GUI utama, manajemen aturan, selector sumber AI, pre-prompt, dan log viewer.
 - `login_gui.py` — Antarmuka login Telegram berbasis GUI (mendukung OTP & 2FA).
-- `autoreply.py` — Mesin penerima pesan & pengirim balasan otomatis (*hot-reload* `config.json`).
+- `autoreply.py` — Mesin penerima pesan & pengirim balasan otomatis (*hot-reload* `config.json`) untuk satu atau banyak akun aktif sekaligus.
+- `accounts.py` — Pengelola daftar akun Telegram (`accounts.json`), migrasi otomatis sesi lama, serta folder sesi (`sessions/`).
 - `engine.py` — Orkestrasi panggilan AI (API, lokal, CLI) beserta *fallback chain*.
 - `envutil.py` — Utilitas pembaca/penulis `.env` tanpa menimpa key lain.
 - `config.example.json` & `.env.example` — Template konfigurasi (disalin otomatis ke `config.json` jika belum ada).

@@ -6,12 +6,14 @@ import random
 import re
 import sys
 import time
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 from pyrogram import Client, filters
 from pyrogram.handlers import MessageHandler
 from pyrogram.errors import FloodWait
 
+import accounts
 import engine
 import memory
 import skills
@@ -186,25 +188,40 @@ async def reply_later(message, text: str, delay_range) -> float:
     return delay
 
 
-def build_app(config: dict) -> Client:
+def build_app(
+    config: dict,
+    account: dict | None = None,
+    multi: bool = False,
+) -> Client:
     api_id = as_int("API_ID")
     api_hash = env("API_HASH")
     if not api_id or not api_hash:
         logger.error("API_ID / API_HASH kosong. Isi file .env lalu jalankan login.bat sekali.")
         sys.exit(1)
 
-    session_name = config.get("session_name", "autoreply")
-    if not (BASE / f"{session_name}.session").exists():
+    acc_info = dict(account or {})
+    session_name = str(acc_info.get("session_name") or config.get("session_name") or "autoreply")
+    session_path = accounts.session_file(session_name, BASE)
+    if not session_path.exists():
         logger.error("Belum ada sesi login (%s.session). Jalankan login.bat dulu.", session_name)
         sys.exit(1)
 
-    app = Client(session_name, api_id=api_id, api_hash=api_hash, workdir=str(BASE))
+    workdir = session_path.parent
+    app = Client(session_name, api_id=api_id, api_hash=api_hash, workdir=str(workdir))
     last_reply: dict[int, float] = {}
     seen: dict[int, set[int]] = {}
     in_flight: set[int] = set()
+    tag = f"[{session_name}] " if multi else ""
+
+    def current_account_override() -> dict:
+        for item in accounts.load_accounts(base_dir=BASE):
+            if item["session_name"] == session_name:
+                return item
+        return acc_info
 
     async def handle(client: Client, message) -> None:
         config = load_config()
+        acc_cfg = current_account_override()
         in_group = message.chat.type.name != "PRIVATE"
 
         if in_group and not config.get("reply_in_groups", False):
@@ -230,25 +247,26 @@ def build_app(config: dict) -> Client:
         label = chat_label(message)
         scope = "Grup" if in_group else "Privat"
         text = message.text or message.caption or ""
-        mode = str(config.get("reply_mode") or "both").strip().lower()
+        mode = str(acc_cfg.get("reply_mode") or config.get("reply_mode") or "both").strip().lower()
         if mode not in ("premade", "ai", "both"):
             mode = "both"
         rule = pick_rule(config, text, in_group, mode)
         if not rule:
             if text.strip():
-                logger.info("[LEWATI] %s (%s) | tidak ada aturan cocok (mode=%s) | input=%s",
-                            label, scope, mode, excerpt(text, 120))
+                logger.info("[LEWATI] %s%s (%s) | tidak ada aturan cocok (mode=%s) | input=%s",
+                            tag, label, scope, mode, excerpt(text, 120))
                 if not in_group:
                     memory.record_interaction(
                         message.chat.id, label, in_group, text,
                         reply_kind="LEWATI", tg_message_id=message.id,
+                        account_session=session_name,
                     )
             return
 
         use_ai = rule.get("type") == "ai" or bool(rule.get("ai"))
         if use_ai and not text.strip():
-            logger.info("[LEWATI] %s (%s) | pesan kosong/media untuk aturan AI '%s'.",
-                        label, scope, rule.get("name", "?"))
+            logger.info("[LEWATI] %s%s (%s) | pesan kosong/media untuk aturan AI '%s'.",
+                        tag, label, scope, rule.get("name", "?"))
             return
 
         if message.chat.id in in_flight:
@@ -259,15 +277,15 @@ def build_app(config: dict) -> Client:
         if cooldown > 0 and message.chat.id in last_reply:
             elapsed = now - last_reply[message.chat.id]
             if elapsed < cooldown:
-                logger.info("[LEWATI] %s | masih jeda cooldown (%.0f/%.0f dtk).",
-                            label, cooldown - elapsed, cooldown)
+                logger.info("[LEWATI] %s%s | masih jeda cooldown (%.0f/%.0f dtk).",
+                            tag, label, cooldown - elapsed, cooldown)
                 return
 
         in_flight.add(message.chat.id)
         try:
-            logger.info("[MASUK]  %s (%s) <- %s", label, scope, excerpt(text, 240))
-            logger.info("[ATURAN] '%s' (tipe=%s, mode=%s)",
-                        rule.get("name", "?"), rule.get("type", "keyword"), mode)
+            logger.info("[MASUK]  %s%s (%s) <- %s", tag, label, scope, excerpt(text, 240))
+            logger.info("[ATURAN] %s'%s' (tipe=%s, mode=%s)",
+                        tag, rule.get("name", "?"), rule.get("type", "keyword"), mode)
 
             reply_text = str(rule.get("reply") or "").strip()
             reply_kind = "PREMADE"
@@ -275,17 +293,26 @@ def build_app(config: dict) -> Client:
             user_prompt = text[:2000]
 
             if use_ai:
-                llm = config.get("llm") or {}
+                llm = dict(config.get("llm") or {})
+                if str(acc_cfg.get("system_prompt") or "").strip():
+                    llm["system_prompt"] = acc_cfg["system_prompt"]
+                if str(acc_cfg.get("knowledge") or "").strip():
+                    llm["knowledge"] = acc_cfg["knowledge"]
+
                 if not llm.get("enabled", False):
-                    logger.info("[AI FALLBACK] LLM nonaktif di pengaturan; pakai balasan cadangan.")
+                    logger.info("[AI FALLBACK] %sLLM nonaktif di pengaturan; pakai balasan cadangan.", tag)
                     reply_text = reply_text or str(llm.get("fallback") or "").strip()
                     reply_kind = "CADANGAN"
                 else:
                     history = memory.get_ai_history(
-                        message.chat.id, limit_pairs=int(llm.get("history_messages", 6))
+                        message.chat.id,
+                        limit_pairs=int(llm.get("history_messages", 6)),
+                        account_session=session_name,
                     )
-                    contact_notes = memory.get_contact_notes(message.chat.id)
-                    matched_skills = skills.pick_skills(text)
+                    contact_notes = memory.get_contact_notes(
+                        message.chat.id, account_session=session_name
+                    )
+                    matched_skills = skills.pick_skills(text, account_session=session_name)
                     sys_prompt = build_system_prompt(llm, rule, contact_notes, matched_skills)
                     messages = [{"role": "system", "content": sys_prompt}]
                     messages.extend(history)
@@ -298,8 +325,8 @@ def build_app(config: dict) -> Client:
                         f", skill=[{', '.join(s['name'] for s in matched_skills)}]"
                         if matched_skills else ""
                     )
-                    logger.info("[AI]     Meminta balasan (riwayat=%d pesan, sumber aktif=%d%s)",
-                                len(history), active_engines, skill_info)
+                    logger.info("[AI]     %sMeminta balasan (riwayat=%d pesan, sumber aktif=%d%s)",
+                                tag, len(history), active_engines, skill_info)
                     started = time.monotonic()
                     try:
                         generated, source = await asyncio.to_thread(
@@ -312,23 +339,23 @@ def build_app(config: dict) -> Client:
                             reply_text = generated
                             reply_kind = "AI"
                             source_label = source
-                            logger.info("[AI OK]  Sumber: %s | %.1f dtk | %d karakter",
-                                        source, time.monotonic() - started, len(reply_text))
+                            logger.info("[AI OK]  %sSumber: %s | %.1f dtk | %d karakter",
+                                        tag, source, time.monotonic() - started, len(reply_text))
                         else:
-                            logger.warning("[AI FALLBACK] Jawaban AI kosong; pakai balasan cadangan.")
+                            logger.warning("[AI FALLBACK] %sJawaban AI kosong; pakai balasan cadangan.", tag)
                             reply_text = reply_text or str(llm.get("fallback") or "").strip()
                             reply_kind = "CADANGAN"
                     except Exception as exc:
-                        logger.error("[AI FALLBACK] Gagal (%.1f dtk): %s",
-                                     time.monotonic() - started, exc)
+                        logger.error("[AI FALLBACK] %sGagal (%.1f dtk): %s",
+                                     tag, time.monotonic() - started, exc)
                         reply_text = reply_text or str(llm.get("fallback") or "").strip()
                         reply_kind = "CADANGAN"
 
             if not reply_text:
-                logger.info("[LEWATI] %s | balasan kosong.", label)
+                logger.info("[LEWATI] %s%s | balasan kosong.", tag, label)
                 return
 
-            logger.info("[KELUAR] %s [%s] -> %s", label, reply_kind, excerpt(reply_text, 240))
+            logger.info("[KELUAR] %s%s [%s] -> %s", tag, label, reply_kind, excerpt(reply_text, 240))
             try:
                 delay = await reply_later(message, reply_text, config.get("delay_seconds"))
                 last_reply[message.chat.id] = time.monotonic()
@@ -339,8 +366,9 @@ def build_app(config: dict) -> Client:
                     rule_name=rule.get("name", ""),
                     source=source_label,
                     tg_message_id=message.id,
+                    account_session=session_name,
                 )
-                logger.info("[TERKIRIM] %s (delay=%.1f dtk)", label, delay)
+                logger.info("[TERKIRIM] %s%s (delay=%.1f dtk)", tag, label, delay)
             except Exception as exc:
                 memory.record_interaction(
                     message.chat.id, label, in_group, text,
@@ -349,8 +377,9 @@ def build_app(config: dict) -> Client:
                     rule_name=rule.get("name", ""),
                     source=source_label,
                     tg_message_id=message.id,
+                    account_session=session_name,
                 )
-                logger.error("[GAGAL]  %s -> %s", label, exc)
+                logger.error("[GAGAL]  %s%s -> %s", tag, label, exc)
         finally:
             in_flight.discard(message.chat.id)
 
@@ -375,12 +404,19 @@ async def run_bot() -> None:
         memory.init_db()
 
         config = load_config()
-        app = build_app(config)
+        active_accs = accounts.active_accounts(base_dir=BASE)
+        if not active_accs:
+            fallback_sess = str(config.get("session_name") or "autoreply")
+            active_accs = [{"session_name": fallback_sess, "enabled": True}]
+        multi = len(active_accs) > 1
+        apps = [build_app(config, acc, multi=multi) for acc in active_accs]
 
         enabled = [r.get("name") for r in config.get("rules", []) if r.get("enabled", True)]
         labels = {"premade": "Premade saja", "ai": "AI saja", "both": "Premade + AI"}
         mode = str(config.get("reply_mode") or "both").strip().lower()
-        logger.info("Mode balasan: %s.", labels.get(mode, mode))
+        logger.info("Mode balasan global: %s. Akun aktif: %d (%s).",
+                    labels.get(mode, mode), len(active_accs),
+                    ", ".join(a["session_name"] for a in active_accs))
         logger.info("Auto-reply aktif. Aturan: %s", ", ".join(enabled) or "(tidak ada)")
         logger.info("Jeda per chat: %s detik. Grup: %s.", config.get("cooldown_seconds", 0),
                     "ya" if config.get("reply_in_groups") else "tidak")
@@ -396,28 +432,25 @@ async def run_bot() -> None:
         else:
             logger.info("AI nonaktif; hanya balasan premade/cadangan.")
 
-        async with app:
-            me = await app.get_me()
-            full_name = " ".join(filter(None, [me.first_name, me.last_name]))
-            try:
-                ACCOUNT_PATH.write_text(
-                    json.dumps(
-                        {
-                            "id": me.id,
-                            "name": full_name,
-                            "username": me.username or "",
-                            "phone": env("PHONE"),
-                            "session_name": config.get("session_name", "autoreply"),
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
+        async with AsyncExitStack() as stack:
+            for acc, app in zip(active_accs, apps):
+                await stack.enter_async_context(app)
+                me = await app.get_me()
+                full_name = " ".join(filter(None, [me.first_name, me.last_name])).strip()
+                accounts.upsert_account(
+                    {
+                        "session_name": acc["session_name"],
+                        "id": me.id,
+                        "name": full_name,
+                        "username": me.username or "",
+                        "phone": acc.get("phone") or env("PHONE"),
+                        "enabled": True,
+                    },
+                    base_dir=BASE,
                 )
-            except OSError:
-                pass
-            logger.info("Masuk sebagai %s (@%s). Tekan Ctrl+C untuk berhenti.",
-                        full_name, me.username or "-")
+                logger.info("Masuk [%s] sebagai %s (@%s).",
+                            acc["session_name"], full_name, me.username or "-")
+            logger.info("Semua akun siap. Tekan Ctrl+C untuk berhenti.")
             while not STOP_PATH.exists():
                 await asyncio.sleep(1)
             STOP_PATH.unlink(missing_ok=True)

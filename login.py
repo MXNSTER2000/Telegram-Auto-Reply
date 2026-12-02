@@ -16,6 +16,7 @@ from pyrogram.errors import (
     PhoneNumberInvalid,
 )
 
+import accounts
 from envutil import as_int, env, load_env, set_env_values, setup_console
 
 BASE = Path(__file__).resolve().parent
@@ -26,11 +27,11 @@ load_env(str(ENV_PATH))
 
 
 def get_session_name() -> str:
-    try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        return str(data.get("session_name") or "autoreply").strip() or "autoreply"
-    except (OSError, ValueError):
-        return "autoreply"
+    if "--session" in sys.argv:
+        idx = sys.argv.index("--session")
+        if idx + 1 < len(sys.argv) and sys.argv[idx + 1].strip():
+            return accounts.slugify_session(sys.argv[idx + 1])
+    return accounts.next_session_name(BASE)
 
 
 def write_env(api_id: int, api_hash: str, phone: str) -> None:
@@ -89,13 +90,14 @@ def load_credentials() -> tuple[int, str, str]:
 async def main() -> None:
     api_id, api_hash, phone = load_credentials()
     session_name = get_session_name()
+    workdir = accounts.session_workdir(session_name, BASE)
 
     app = Client(
         session_name,
         api_id=api_id,
         api_hash=api_hash,
         phone_number=phone,
-        workdir=str(BASE),
+        workdir=str(workdir),
     )
     try:
         await app.start()
@@ -121,18 +123,17 @@ async def main() -> None:
     try:
         me = await app.get_me()
         full_name = " ".join(filter(None, [me.first_name, me.last_name])).rstrip()
+        entry = {
+            "id": me.id,
+            "name": full_name,
+            "username": me.username or "",
+            "phone": phone,
+            "session_name": session_name,
+            "enabled": True,
+        }
+        accounts.upsert_account(entry, base_dir=BASE)
         (BASE / "account.json").write_text(
-            json.dumps(
-                {
-                    "id": me.id,
-                    "name": full_name,
-                    "username": me.username or "",
-                    "phone": phone,
-                    "session_name": session_name,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
+            json.dumps(entry, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         print()

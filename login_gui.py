@@ -21,6 +21,7 @@ from pyrogram.errors import (
     SessionPasswordNeeded,
 )
 
+import accounts
 from envutil import env, load_env, set_env_values
 
 BASE = Path(__file__).resolve().parent
@@ -30,12 +31,12 @@ ACCOUNT_PATH = BASE / "account.json"
 GUI_PID_PATH = BASE / "gui.pid"
 
 
-def get_session_name() -> str:
-    try:
-        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-        return str(data.get("session_name") or "autoreply").strip() or "autoreply"
-    except (OSError, ValueError):
-        return "autoreply"
+def get_initial_session() -> str:
+    if "--session" in sys.argv:
+        idx = sys.argv.index("--session")
+        if idx + 1 < len(sys.argv) and sys.argv[idx + 1].strip():
+            return accounts.slugify_session(sys.argv[idx + 1])
+    return accounts.next_session_name(BASE)
 
 
 def get_theme() -> str:
@@ -77,7 +78,7 @@ class LoginApp:
         ctk.set_default_color_theme("blue")
 
         root.title("Login Telegram - Auto Reply")
-        root.geometry("500x380")
+        root.geometry("500x430")
         root.resizable(False, False)
 
         outer = ctk.CTkFrame(root, fg_color="transparent")
@@ -102,11 +103,17 @@ class LoginApp:
         self.creds.pack(fill="x")
 
         load_env(str(ENV_PATH))
+        initial_session = get_initial_session()
+        existing_accounts = accounts.load_accounts(base_dir=BASE)
+        default_phone = "" if existing_accounts else env("PHONE")
+
+        self.session_var = tk.StringVar(value=initial_session)
         self.api_id_var = tk.StringVar(value=env("API_ID"))
         self.api_hash_var = tk.StringVar(value=env("API_HASH"))
-        self.phone_var = tk.StringVar(value=env("PHONE"))
+        self.phone_var = tk.StringVar(value=default_phone)
 
-        self._field(self.creds, "API ID", self.api_id_var, top_pad=12)
+        self._field(self.creds, "Nama Sesi", self.session_var, hint="contoh: autoreply, akun-toko, akun-2", top_pad=12)
+        self._field(self.creds, "API ID", self.api_id_var)
         self._field(self.creds, "API hash", self.api_hash_var)
         self._field(self.creds, "Nomor HP", self.phone_var, hint="contoh +6281234567890")
 
@@ -164,10 +171,14 @@ class LoginApp:
             self.start_bot()
 
     def start_login(self) -> None:
+        session_name = accounts.slugify_session(self.session_var.get())
         api_id = self.api_id_var.get().strip()
         api_hash = self.api_hash_var.get().strip()
         phone = self.phone_var.get().strip().replace(" ", "")
 
+        if not session_name:
+            self.status.set("Nama sesi tidak boleh kosong.")
+            return
         if not api_id.isdigit() or not (5 <= len(api_id) <= 10):
             self.status.set("API ID harus angka (5-10 digit).")
             return
@@ -183,21 +194,21 @@ class LoginApp:
         self._busy(True)
         self.status.set("Menghubungi Telegram...")
         self.worker = threading.Thread(
-            target=self._run_flow, args=(int(api_id), api_hash, phone), daemon=True
+            target=self._run_flow, args=(session_name, int(api_id), api_hash, phone), daemon=True
         )
         self.worker.start()
 
-    def _run_flow(self, api_id: int, api_hash: str, phone: str) -> None:
+    def _run_flow(self, session_name: str, api_id: int, api_hash: str, phone: str) -> None:
         asyncio.set_event_loop(self.loop)
         try:
-            self.loop.run_until_complete(self._flow(api_id, api_hash, phone))
+            self.loop.run_until_complete(self._flow(session_name, api_id, api_hash, phone))
         except Exception as exc:
             self.events.put(("error", describe_error(exc)))
 
-    async def _flow(self, api_id: int, api_hash: str, phone: str) -> None:
+    async def _flow(self, session_name: str, api_id: int, api_hash: str, phone: str) -> None:
         self.aq = asyncio.Queue()
-        session_name = get_session_name()
-        app = Client(session_name, api_id=api_id, api_hash=api_hash, workdir=str(BASE))
+        workdir = accounts.session_workdir(session_name, BASE)
+        app = Client(session_name, api_id=api_id, api_hash=api_hash, workdir=str(workdir))
         self.client = app
         await app.connect()
         try:
@@ -244,24 +255,23 @@ class LoginApp:
                 ENV_PATH,
             )
             full_name = " ".join(filter(None, [me.first_name, me.last_name])).strip()
+            entry = {
+                "id": me.id,
+                "name": full_name,
+                "username": me.username or "",
+                "phone": phone,
+                "session_name": session_name,
+                "enabled": True,
+            }
+            accounts.upsert_account(entry, base_dir=BASE)
             try:
                 ACCOUNT_PATH.write_text(
-                    json.dumps(
-                        {
-                            "id": me.id,
-                            "name": full_name,
-                            "username": me.username or "",
-                            "phone": phone,
-                            "session_name": session_name,
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
+                    json.dumps(entry, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
             except OSError:
                 pass
-            self.events.put(("done", f"Akun: {full_name}\n@{me.username or '-'}  (ID {me.id})"))
+            self.events.put(("done", f"Sesi: {session_name}\nAkun: {full_name}\n@{me.username or '-'}  (ID {me.id})"))
         finally:
             try:
                 await app.disconnect()

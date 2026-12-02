@@ -16,6 +16,8 @@ __pycache__/
 config.json
 chats.db
 chats.db-*
+accounts.json
+sessions/
 *.session
 *.session-*
 

@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import accounts
 import autoreply
 import dialogs
 import engine
@@ -266,13 +267,16 @@ class GuiHelpersAndSmokeTests(unittest.TestCase):
 
             acc_dlg = dialogs.AccountDialog(app)
             st = dialogs.get_account_status(app.cfg)
-            if st["logged_in"]:
-                self.assertEqual(str(acc_dlg.btn_login.cget("state")), "disabled")
-                self.assertEqual(str(acc_dlg.btn_logout.cget("state")), "normal")
-            else:
-                self.assertEqual(str(acc_dlg.btn_login.cget("state")), "normal")
-                self.assertEqual(str(acc_dlg.btn_logout.cget("state")), "disabled")
+            self.assertEqual(str(acc_dlg.btn_login.cget("state")), "normal")
+            expected_logout = "normal" if st.get("total_count", 0) > 0 else "disabled"
+            self.assertEqual(str(acc_dlg.btn_logout.cget("state")), expected_logout)
             acc_dlg.destroy()
+
+            role_dlg = dialogs.AccountRoleDialog(
+                app.root,
+                {"session_name": "test_acc", "username": "tester", "reply_mode": "ai"},
+            )
+            role_dlg.destroy()
         finally:
             try:
                 root.update()
@@ -348,6 +352,226 @@ class MemoryAndSkillsTests(unittest.TestCase):
             self.assertTrue(saved.exists())
             skills.delete_skill(saved)
             self.assertFalse(saved.exists())
+
+
+class MultiAccountTests(unittest.TestCase):
+    def test_accounts_store_migration_and_crud(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            acc_json = base / "accounts.json"
+            (base / "autoreply.session").write_bytes(b"sess")
+            (base / "account.json").write_text(
+                '{"id": 10, "name": "Utama", "username": "utama", "session_name": "autoreply"}',
+                encoding="utf-8",
+            )
+
+            loaded = accounts.load_accounts(acc_json, base)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["session_name"], "autoreply")
+            self.assertTrue(acc_json.exists())
+
+            (base / "sessions").mkdir(exist_ok=True)
+            (base / "sessions" / "jualan.session").write_bytes(b"sess")
+            accounts.upsert_account(
+                {"session_name": "jualan", "name": "Toko B", "enabled": True, "reply_mode": "ai"},
+                acc_json,
+                base,
+            )
+            self.assertEqual(len(accounts.active_accounts(acc_json, base)), 2)
+
+            accounts.upsert_account({"session_name": "jualan", "enabled": False}, acc_json, base)
+            self.assertEqual([a["session_name"] for a in accounts.active_accounts(acc_json, base)], ["autoreply"])
+            self.assertEqual(accounts.next_session_name(base), "akun-2")
+
+            accounts.delete_account("jualan", delete_session_files=True, accounts_path=acc_json, base_dir=base)
+            self.assertEqual([a["session_name"] for a in accounts.load_accounts(acc_json, base)], ["autoreply"])
+
+    def test_memory_isolates_accounts_and_migrates_old_db(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "chats.db"
+            # Create legacy DB without account_session
+            conn = sqlite3.connect(db)
+            conn.executescript(
+                """
+                CREATE TABLE contacts (
+                    chat_id INTEGER PRIMARY KEY, label TEXT, is_group INTEGER DEFAULT 0,
+                    notes TEXT DEFAULT '', needs_attention INTEGER DEFAULT 0,
+                    last_status TEXT DEFAULT '', last_message_at TEXT DEFAULT '',
+                    message_count INTEGER DEFAULT 0
+                );
+                CREATE TABLE messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL,
+                    tg_message_id INTEGER,
+                    role TEXT NOT NULL, content TEXT NOT NULL, reply_kind TEXT DEFAULT '',
+                    rule_name TEXT DEFAULT '', source TEXT DEFAULT '',
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO contacts (chat_id, label, message_count) VALUES (111, '@lama', 1);
+                INSERT INTO messages (chat_id, role, content) VALUES (111, 'user', 'pesan lama');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            memory.init_db(db)
+            memory.record_interaction(
+                111, "@budi_b", False, "halo B", "hai dari B", "AI", "ai", "Groq", 1, db, account_session="akun_b"
+            )
+            self.assertEqual(len(memory.get_chat_messages(111, db_path=db, account_session="autoreply")), 1)
+            self.assertEqual(len(memory.get_chat_messages(111, db_path=db, account_session="akun_b")), 2)
+
+            memory.set_contact_notes(111, "Catatan B", db_path=db, account_session="akun_b")
+            self.assertEqual(memory.get_contact_notes(111, db_path=db, account_session="autoreply"), "")
+            self.assertEqual(memory.get_contact_notes(111, db_path=db, account_session="akun_b"), "Catatan B")
+
+    def test_autoreply_build_app_applies_per_account_overrides(self) -> None:
+        async def run_check() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                db = base / "chats.db"
+                (base / "sessions").mkdir(exist_ok=True)
+                (base / "sessions" / "toko2.session").write_bytes(b"sess")
+                acc = {
+                    "session_name": "toko2",
+                    "username": "toko2",
+                    "enabled": True,
+                    "reply_mode": "ai",
+                    "system_prompt": "Role Toko 2",
+                    "knowledge": "Info Toko 2",
+                }
+                accounts.upsert_account(acc, base / "accounts.json", base)
+
+                cfg = {
+                    "reply_mode": "premade",
+                    "cooldown_seconds": 0,
+                    "delay_seconds": [0, 0],
+                    "reply_in_groups": False,
+                    "ignore_bots": True,
+                    "ignore_service_messages": True,
+                    "rules": [
+                        {"name": "ai-chat", "enabled": True, "type": "ai", "pattern": [], "reply": "Cadangan"}
+                    ],
+                    "llm": {
+                        "enabled": True,
+                        "system_prompt": "Global",
+                        "knowledge": "GlobalInfo",
+                        "engines": [{"id": "groq", "label": "Groq", "type": "api", "enabled": True}],
+                    },
+                }
+                captured: dict = {}
+
+                class FakeClient:
+                    def __init__(self, *args, **kwargs):
+                        self.handlers = []
+                        self.me = None
+
+                    def add_handler(self, handler, group=0):
+                        self.handlers.append(handler.callback)
+
+                class FakeEngine:
+                    @staticmethod
+                    def normalize(e):
+                        return dict(e)
+
+                    @staticmethod
+                    def generate(llm_cfg, messages, temp, max_tokens, logger):
+                        captured["system_prompt"] = messages[0]["content"]
+                        captured["engines"] = llm_cfg.get("engines")
+                        return ("Halo dari Toko 2!", "Groq")
+
+                orig_db = memory.DB_PATH
+                orig_base = autoreply.BASE
+                orig_client = autoreply.Client
+                orig_eng = autoreply.engine
+                orig_as_int = autoreply.as_int
+                orig_env = autoreply.env
+                orig_load = autoreply.load_config
+                memory.DB_PATH = db
+                autoreply.BASE = base
+                autoreply.Client = FakeClient
+                autoreply.engine = FakeEngine
+                autoreply.as_int = lambda k: 12345 if k == "API_ID" else 0
+                autoreply.env = lambda k: "hash" if k == "API_HASH" else ""
+                autoreply.load_config = lambda: cfg
+                try:
+                    memory.init_db(db)
+                    app = autoreply.build_app(cfg, account=acc, multi=True)
+                    replies: list[str] = []
+
+                    class FakeMsg:
+                        id = 55
+                        text = "halo"
+                        caption = None
+                        service = None
+                        outgoing = False
+                        date = None
+                        from_user = SimpleNamespace(id=999, is_bot=False, username="pembeli", first_name="Adi", last_name="")
+                        chat = SimpleNamespace(id=999, type=SimpleNamespace(name="PRIVATE"), title=None, username="pembeli")
+
+                        async def reply_text(self, text, quote=True):
+                            replies.append(text)
+
+                    await app.handlers[0](app, FakeMsg())
+                    self.assertEqual(replies, ["Halo dari Toko 2!"])
+                    self.assertIn("Role Toko 2", captured["system_prompt"])
+                    self.assertIn("Info Toko 2", captured["system_prompt"])
+                    self.assertEqual(captured["engines"], cfg["llm"]["engines"])
+                    self.assertEqual(len(memory.get_chat_messages(999, db_path=db, account_session="toko2")), 2)
+                    self.assertEqual(memory.get_chat_messages(999, db_path=db, account_session="autoreply"), [])
+                finally:
+                    memory.DB_PATH = orig_db
+                    autoreply.BASE = orig_base
+                    autoreply.Client = orig_client
+                    autoreply.engine = orig_eng
+                    autoreply.as_int = orig_as_int
+                    autoreply.env = orig_env
+                    autoreply.load_config = orig_load
+
+        asyncio.run(run_check())
+
+    def test_skills_per_account_filtering_and_save(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp)
+            skills.save_skill(
+                "global-skill",
+                "Global Skill",
+                True,
+                ["halo"],
+                False,
+                "Panduan semua akun.",
+                skills_dir=sdir,
+            )
+            skills.save_skill(
+                "toko-a",
+                "Skill Toko A",
+                True,
+                ["halo"],
+                False,
+                "Khusus Toko A.",
+                skills_dir=sdir,
+                accounts=["akun-a", "akun-c"],
+            )
+            skills.save_skill(
+                "toko-b",
+                "Skill Toko B",
+                True,
+                [],
+                True,
+                "Selalu aktif Toko B.",
+                skills_dir=sdir,
+                accounts=["akun-b"],
+            )
+
+            names_a = [s["name"] for s in skills.pick_skills("halo kak", sdir, account_session="akun-a")]
+            names_b = [s["name"] for s in skills.pick_skills("halo kak", sdir, account_session="akun-b")]
+            self.assertEqual(names_a, ["Global Skill", "Skill Toko A"])
+            self.assertEqual(names_b, ["Global Skill", "Skill Toko B"])
+
+            loaded = {s["slug"]: s for s in skills.load_skills(sdir)}
+            self.assertEqual(loaded["global-skill"]["accounts"], [])
+            self.assertEqual(loaded["toko-a"]["accounts"], ["akun-a", "akun-c"])
 
 
 if __name__ == "__main__":

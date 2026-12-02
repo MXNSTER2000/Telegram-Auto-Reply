@@ -7,6 +7,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
+import accounts
 import engine
 import skills
 from envutil import set_env_values
@@ -151,32 +152,49 @@ def clear_account_info() -> None:
 
 
 def get_account_status(cfg: dict | None = None) -> dict:
-    """Inspect .env, .session, and account.json to describe current login state."""
+    """Inspect .env and accounts.json to describe current Telegram login state."""
     cfg = cfg or {}
     env_data = read_env()
-    session_name = str(cfg.get("session_name") or "autoreply").strip() or "autoreply"
-    session_path = BASE / f"{session_name}.session"
     has_creds = bool(env_data.get("API_ID") and env_data.get("API_HASH"))
-    has_session = session_path.exists()
-    logged_in = has_creds and has_session
+    all_accounts = accounts.load_accounts(base_dir=BASE)
+    active_list = [a for a in all_accounts if a.get("enabled", True)]
+    primary = active_list[0] if active_list else (all_accounts[0] if all_accounts else None)
 
-    info: dict = {}
-    if ACCOUNT_PATH.exists():
-        try:
-            info = json.loads(ACCOUNT_PATH.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            info = {}
+    if primary:
+        session_name = primary["session_name"]
+        session_path = accounts.session_file(session_name, BASE)
+        has_session = session_path.exists()
+        logged_in = has_creds and has_session
+        return {
+            "logged_in": logged_in,
+            "has_creds": has_creds,
+            "has_session": has_session,
+            "session_name": session_name,
+            "session_path": session_path,
+            "id": primary.get("id", ""),
+            "name": primary.get("name", ""),
+            "username": primary.get("username", ""),
+            "phone": primary.get("phone") or env_data.get("PHONE", ""),
+            "active_count": len(active_list),
+            "total_count": len(all_accounts),
+            "accounts": all_accounts,
+        }
 
+    session_name = str(cfg.get("session_name") or "autoreply").strip() or "autoreply"
+    session_path = accounts.session_file(session_name, BASE)
     return {
-        "logged_in": logged_in,
+        "logged_in": False,
         "has_creds": has_creds,
-        "has_session": has_session,
+        "has_session": session_path.exists(),
         "session_name": session_name,
         "session_path": session_path,
-        "id": info.get("id", ""),
-        "name": info.get("name", ""),
-        "username": info.get("username", ""),
-        "phone": info.get("phone") or env_data.get("PHONE", ""),
+        "id": "",
+        "name": "",
+        "username": "",
+        "phone": env_data.get("PHONE", ""),
+        "active_count": 0,
+        "total_count": 0,
+        "accounts": [],
     }
 
 
@@ -954,146 +972,318 @@ class CheckDialog(ctk.CTkToplevel):
             pass
 
 
-class AccountDialog(ctk.CTkToplevel):
-    """Manage logged-in Telegram account: view info, verify session, logout/switch."""
+class AccountRoleDialog(ctk.CTkToplevel):
+    """Edit per-account reply mode, pre-prompt, and business knowledge overrides."""
 
-    def __init__(self, app) -> None:
-        super().__init__(app.root)
-        self.app = app
-        self.title("Kelola Akun Telegram")
-        self.geometry("520x350")
-        self.resizable(False, False)
-        self.transient(app.root)
+    MODE_LABELS = [
+        ("Ikut Pengaturan Global", ""),
+        ("Premade Saja (premade)", "premade"),
+        ("AI Saja (ai)", "ai"),
+        ("Premade + AI (both)", "both"),
+    ]
+
+    def __init__(self, parent, account: dict, on_saved=None) -> None:
+        super().__init__(parent)
+        self.account = dict(account)
+        self.on_saved = on_saved
+        label = f"@{account['username']}" if account.get("username") else (account.get("name") or account["session_name"])
+        self.title(f"Role & Prompt Akun — {label}")
+        self.geometry("560x590")
+        self.minsize(480, 480)
+        self.transient(parent)
         self.grab_set()
 
         outer = ctk.CTkFrame(self, fg_color="transparent")
         outer.pack(fill="both", expand=True, padx=16, pady=16)
 
-        self.v_state = tk.StringVar()
-        self.v_name = tk.StringVar()
-        self.v_user = tk.StringVar()
-        self.v_id = tk.StringVar()
-        self.v_phone = tk.StringVar()
-        self.v_session = tk.StringVar()
-        self.v_note = tk.StringVar()
+        ctk.CTkLabel(
+            outer,
+            text=f"Pengaturan khusus untuk {label} (sesi: {account['session_name']}). "
+                 "Kosongkan jika ingin mengikuti pengaturan global, namun tetap memakai 1 AI pool yang sama.",
+            text_color=("gray35", "gray70"),
+            wraplength=510,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 10))
 
-        info = ctk.CTkFrame(outer, corner_radius=10)
-        info.pack(fill="x")
-        info.columnconfigure(1, weight=1)
+        mode_row = ctk.CTkFrame(outer, fg_color="transparent")
+        mode_row.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(mode_row, text="Mode Balasan:", width=120, anchor="w").pack(side="left")
+        current_mode = str(account.get("reply_mode") or "").strip().lower()
+        initial_label = next((lbl for lbl, val in self.MODE_LABELS if val == current_mode), self.MODE_LABELS[0][0])
+        self.mode_var = tk.StringVar(value=initial_label)
+        ctk.CTkOptionMenu(
+            mode_row,
+            variable=self.mode_var,
+            values=[lbl for lbl, _ in self.MODE_LABELS],
+            width=260,
+        ).pack(side="left", fill="x", expand=True)
 
-        rows = [
-            ("Status:", self.v_state),
-            ("Nama:", self.v_name),
-            ("Username:", self.v_user),
-            ("User ID:", self.v_id),
-            ("Nomor HP:", self.v_phone),
-            ("File Sesi:", self.v_session),
+        ctk.CTkLabel(outer, text="Pre-Prompt / Role Khusus (kosong = ikut global):", anchor="w").pack(
+            fill="x", pady=(0, 4)
+        )
+        self.prompt_box = ctk.CTkTextbox(outer, height=130)
+        self.prompt_box.pack(fill="both", expand=True, pady=(0, 10))
+        self.prompt_box.insert("1.0", account.get("system_prompt") or "")
+
+        ctk.CTkLabel(outer, text="Info Usaha / Konteks Khusus (kosong = ikut global):", anchor="w").pack(
+            fill="x", pady=(0, 4)
+        )
+        self.knowledge_box = ctk.CTkTextbox(outer, height=110)
+        self.knowledge_box.pack(fill="both", expand=True, pady=(0, 10))
+        self.knowledge_box.insert("1.0", account.get("knowledge") or "")
+
+        active_sk = [
+            sk["name"]
+            for sk in skills.load_skills()
+            if sk.get("enabled", True) and skills.skill_applies_to(sk, account["session_name"])
         ]
-        for idx, (lbl, var) in enumerate(rows):
-            ctk.CTkLabel(info, text=lbl, width=95, anchor="w").grid(
-                row=idx, column=0, sticky="w", padx=(14, 6), pady=(10 if idx == 0 else 3, 10 if idx == 5 else 3)
-            )
-            label = ctk.CTkLabel(
-                info, textvariable=var, font=("Segoe UI", 12, "bold" if idx == 0 else "normal"), anchor="w"
-            )
-            label.grid(
-                row=idx, column=1, sticky="w", padx=(0, 14), pady=(10 if idx == 0 else 3, 10 if idx == 5 else 3)
-            )
-            if idx == 0:
-                self.lbl_state = label
+        sk_summary = ", ".join(active_sk) if active_sk else "(Belum ada skill aktif)"
+        ctk.CTkLabel(
+            outer,
+            text=(
+                f"Skills aktif untuk akun ini: {sk_summary}\n"
+                "Info: Untuk mengatur skill spesifik per akun, buka Kelola AI & Pre-Prompt → tab Skills (.md)."
+            ),
+            text_color=("gray35", "gray70"),
+            wraplength=510,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 10))
 
         btns = ctk.CTkFrame(outer, fg_color="transparent")
-        btns.pack(fill="x", pady=(14, 0))
-        self.btn_login = ctk.CTkButton(btns, text="Login Akun", width=105, command=self.do_login)
-        self.btn_login.pack(side="left")
-        self.btn_check = ctk.CTkButton(
-            btns, text="Cek Sesi", width=90, fg_color="gray40", command=self.do_check
+        btns.pack(fill="x")
+        ctk.CTkButton(btns, text="Reset ke Global", width=130, fg_color="gray40", command=self._reset).pack(
+            side="left"
         )
-        self.btn_check.pack(side="left", padx=6)
-        self.btn_logout = ctk.CTkButton(
-            btns, text="Logout / Ganti Akun", width=145, fg_color="#a12622", hover_color="#7d1c19",
-            command=self.do_logout,
+        ctk.CTkButton(btns, text="Batal", width=80, fg_color="gray40", command=self.destroy).pack(
+            side="right", padx=(6, 0)
         )
-        self.btn_logout.pack(side="left")
-        ctk.CTkButton(btns, text="Tutup", width=75, fg_color="gray40", command=self.destroy).pack(side="right")
+        ctk.CTkButton(btns, text="Simpan", width=100, command=self._save).pack(side="right")
+
+    def _reset(self) -> None:
+        self.mode_var.set(self.MODE_LABELS[0][0])
+        self.prompt_box.delete("1.0", "end")
+        self.knowledge_box.delete("1.0", "end")
+
+    def _save(self) -> None:
+        mode_map = dict(self.MODE_LABELS)
+        self.account["reply_mode"] = mode_map.get(self.mode_var.get(), "")
+        self.account["system_prompt"] = self.prompt_box.get("1.0", "end").strip()
+        self.account["knowledge"] = self.knowledge_box.get("1.0", "end").strip()
+        accounts.upsert_account(self.account, base_dir=BASE)
+        if callable(self.on_saved):
+            self.on_saved()
+        self.destroy()
+
+
+class AccountDialog(ctk.CTkToplevel):
+    """Manage multiple Telegram accounts: add, enable/disable, per-account role, check, logout."""
+
+    def __init__(self, app) -> None:
+        super().__init__(app.root)
+        self.app = app
+        self.title("Kelola Akun Telegram (Multi-Akun)")
+        self.geometry("760x470")
+        self.minsize(640, 400)
+        self.transient(app.root)
+        self.grab_set()
+        self._accounts_by_session: dict[str, dict] = {}
+
+        outer = ctk.CTkFrame(self, fg_color="transparent")
+        outer.pack(fill="both", expand=True, padx=16, pady=16)
 
         ctk.CTkLabel(
-            outer, textvariable=self.v_note, text_color=("gray35", "gray70"), wraplength=480, justify="left"
-        ).pack(anchor="w", pady=(12, 0))
+            outer,
+            text="Daftar Akun Telegram (semua akun Aktif berjalan bersamaan memakai 1 AI pool)",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).pack(anchor="w", pady=(0, 8))
+
+        tree_wrap = ctk.CTkFrame(outer, corner_radius=8)
+        tree_wrap.pack(fill="both", expand=True)
+        style_treeview(tree_wrap)
+
+        cols = ("account", "session", "role", "status")
+        self.tree = ttk.Treeview(
+            tree_wrap, columns=cols, show="headings", selectmode="browse", style="Modern.Treeview"
+        )
+        self.tree.heading("account", text="Akun")
+        self.tree.heading("session", text="Nama Sesi")
+        self.tree.heading("role", text="Role / Mode")
+        self.tree.heading("status", text="Status")
+        self.tree.column("account", width=230, anchor="w")
+        self.tree.column("session", width=130, anchor="w")
+        self.tree.column("role", width=210, anchor="w")
+        self.tree.column("status", width=110, anchor="center")
+
+        scroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=4)
+        scroll.pack(side="right", fill="y", pady=4, padx=(0, 4))
+        self.tree.bind("<Double-1>", lambda _e: self.do_edit_role())
+
+        btns = ctk.CTkFrame(outer, fg_color="transparent")
+        btns.pack(fill="x", pady=(12, 0))
+        self.btn_login = ctk.CTkButton(btns, text="+ Tambah Akun...", width=130, command=self.do_login)
+        self.btn_login.pack(side="left")
+        self.btn_toggle = ctk.CTkButton(
+            btns, text="Aktif / Nonaktif", width=120, fg_color="gray40", command=self.do_toggle
+        )
+        self.btn_toggle.pack(side="left", padx=(6, 0))
+        self.btn_role = ctk.CTkButton(
+            btns, text="Atur Role / Prompt...", width=150, command=self.do_edit_role
+        )
+        self.btn_role.pack(side="left", padx=(6, 0))
+        self.btn_check = ctk.CTkButton(
+            btns, text="Cek Sesi", width=85, fg_color="gray40", command=self.do_check
+        )
+        self.btn_check.pack(side="left", padx=(6, 0))
+        self.btn_logout = ctk.CTkButton(
+            btns,
+            text="Logout / Hapus",
+            width=125,
+            fg_color="#a12622",
+            hover_color="#7d1c19",
+            command=self.do_logout,
+        )
+        self.btn_logout.pack(side="left", padx=(6, 0))
+        ctk.CTkButton(btns, text="Tutup", width=75, fg_color="gray40", command=self.destroy).pack(side="right")
+
+        self.v_note = tk.StringVar(value="")
+        ctk.CTkLabel(
+            outer, textvariable=self.v_note, text_color=("gray35", "gray70"), wraplength=710, justify="left"
+        ).pack(anchor="w", pady=(10, 0))
         self.refresh()
 
+    def _selected_account(self) -> dict | None:
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        return self._accounts_by_session.get(sel[0])
+
+    @staticmethod
+    def _role_summary(acc: dict) -> str:
+        parts = []
+        if acc.get("reply_mode"):
+            parts.append(f"mode:{acc['reply_mode']}")
+        if acc.get("system_prompt") or acc.get("knowledge"):
+            parts.append("prompt kustom")
+        return ", ".join(parts) if parts else "Ikut Global"
+
     def refresh(self) -> None:
-        st = get_account_status(self.app.cfg)
+        selected = self.tree.selection()
+        prev_iid = selected[0] if selected else None
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self._accounts_by_session.clear()
+
+        all_accs = accounts.load_accounts(base_dir=BASE)
+        for acc in all_accs:
+            sess = acc["session_name"]
+            self._accounts_by_session[sess] = acc
+            display = f"@{acc['username']}" if acc.get("username") else (acc.get("name") or sess)
+            if acc.get("username") and acc.get("name"):
+                display = f"{acc['name']} (@{acc['username']})"
+            has_sess = accounts.session_file(sess, BASE).exists()
+            status = "✓ Aktif" if acc.get("enabled", True) else "○ Nonaktif"
+            if not has_sess:
+                status += " (no session)"
+            self.tree.insert(
+                "",
+                "end",
+                iid=sess,
+                values=(display, sess, self._role_summary(acc), status),
+            )
+
+        children = self.tree.get_children()
+        if prev_iid and prev_iid in children:
+            self.tree.selection_set(prev_iid)
+        elif children:
+            self.tree.selection_set(children[0])
+
+        has_any = bool(all_accs)
         bot_running = self.app.is_bot_running()
-        if st["logged_in"]:
-            self.v_state.set("Terhubung (sesi aktif)")
-            self.lbl_state.configure(text_color="#3fb950")
-            self.v_name.set(st["name"] or "(Klik 'Cek Sesi' untuk muat nama)")
-            self.v_user.set(f"@{st['username']}" if st["username"] else "-")
-            self.v_id.set(str(st["id"] or "-"))
-            self.v_phone.set(st["phone"] or "-")
-            self.v_session.set(f"{st['session_name']}.session (ada)")
-            self.btn_login.configure(state="disabled")
-            self.btn_check.configure(state="disabled" if bot_running else "normal")
-            self.btn_logout.configure(state="normal")
-            if bot_running:
-                self.v_note.set(
-                    "Bot sedang berjalan. Tombol Login dinonaktifkan karena sudah ada akun aktif; "
-                    "hentikan bot atau klik 'Logout / Ganti Akun' untuk mengganti akun."
-                )
-            else:
-                self.v_note.set(
-                    "Akun sudah login. Tombol Login dinonaktifkan agar tidak bentrok dengan sesi aktif. "
-                    "Gunakan 'Logout / Ganti Akun' untuk beralih ke akun lain."
-                )
+        self.btn_toggle.configure(state="normal" if has_any else "disabled")
+        self.btn_role.configure(state="normal" if has_any else "disabled")
+        self.btn_check.configure(state="normal" if (has_any and not bot_running) else "disabled")
+        self.btn_logout.configure(state="normal" if has_any else "disabled")
+
+        active_n = sum(1 for a in all_accs if a.get("enabled", True))
+        if not has_any:
+            self.v_note.set("Belum ada akun Telegram. Klik '+ Tambah Akun...' untuk login.")
+        elif bot_running:
+            self.v_note.set(
+                f"{active_n} dari {len(all_accs)} akun aktif. Bot sedang berjalan — perubahan Aktif/Nonaktif "
+                "berlaku setelah bot dimulai ulang, sedangkan perubahan Role/Prompt berlaku langsung."
+            )
         else:
-            self.v_state.set("Belum login")
-            self.lbl_state.configure(text_color="#f85149")
-            self.v_name.set("-")
-            self.v_user.set("-")
-            self.v_id.set("-")
-            self.v_phone.set(st["phone"] or "-")
-            self.v_session.set(f"{st['session_name']}.session (belum ada)")
-            self.btn_login.configure(state="normal")
-            self.btn_check.configure(state="disabled")
-            self.btn_logout.configure(state="disabled")
-            self.v_note.set("Belum ada sesi login Telegram. Klik 'Login Akun' untuk masuk.")
+            self.v_note.set(
+                f"{active_n} dari {len(all_accs)} akun aktif. Klik dua kali atau 'Atur Role / Prompt...' "
+                "untuk membedakan role tiap akun."
+            )
 
     def do_login(self) -> None:
+        next_sess = accounts.next_session_name(BASE)
         self.destroy()
-        self.app.open_login_window()
+        self.app.open_login_window(session_name=next_sess)
+
+    def do_toggle(self) -> None:
+        acc = self._selected_account()
+        if not acc:
+            return
+        acc["enabled"] = not bool(acc.get("enabled", True))
+        accounts.upsert_account(acc, base_dir=BASE)
+        self.refresh()
+        self.app.refresh_account()
+
+    def do_edit_role(self) -> None:
+        acc = self._selected_account()
+        if not acc:
+            return
+        AccountRoleDialog(
+            self,
+            acc,
+            on_saved=lambda: (self.refresh(), self.app.refresh_account()),
+        )
 
     def do_check(self) -> None:
+        acc = self._selected_account()
+        if not acc:
+            return
         if self.app.is_bot_running():
             messagebox.showinfo("Bot sedang berjalan", "Hentikan bot dulu sebelum cek sesi.", parent=self)
             return
-        st = get_account_status(self.app.cfg)
         env_data = read_env()
+        if not (env_data.get("API_ID") and env_data.get("API_HASH")):
+            messagebox.showerror("API_ID/HASH kosong", "Isi API_ID dan API_HASH di Pengaturan Bot dulu.", parent=self)
+            return
         self.btn_check.configure(state="disabled")
-        self.v_note.set("Memeriksa sesi ke Telegram...")
+        self.v_note.set(f"Memeriksa sesi '{acc['session_name']}' ke Telegram...")
 
         def work() -> None:
             import asyncio
             from pyrogram import Client
 
             async def probe():
+                workdir = accounts.session_workdir(acc["session_name"], BASE)
                 client = Client(
-                    st["session_name"],
+                    acc["session_name"],
                     api_id=int(env_data["API_ID"]),
                     api_hash=env_data["API_HASH"],
-                    workdir=str(BASE),
+                    workdir=str(workdir),
                     no_updates=True,
                 )
                 await client.connect()
                 try:
                     me = await client.get_me()
-                    return {
-                        "id": me.id,
-                        "name": " ".join(filter(None, [me.first_name, me.last_name])).strip(),
-                        "username": me.username or "",
-                        "phone": env_data.get("PHONE", ""),
-                        "session_name": st["session_name"],
-                    }
+                    updated = dict(acc)
+                    updated.update(
+                        {
+                            "id": me.id,
+                            "name": " ".join(filter(None, [me.first_name, me.last_name])).strip(),
+                            "username": me.username or "",
+                            "phone": getattr(me, "phone_number", "") or acc.get("phone") or env_data.get("PHONE", ""),
+                        }
+                    )
+                    return updated
                 finally:
                     try:
                         await client.disconnect()
@@ -1103,7 +1293,7 @@ class AccountDialog(ctk.CTkToplevel):
             loop = asyncio.new_event_loop()
             try:
                 info = loop.run_until_complete(probe())
-                save_account_info(info)
+                accounts.upsert_account(info, base_dir=BASE)
                 self.after(0, lambda: self._done_check(info, None))
             except Exception as exc:
                 self.after(0, lambda e=exc: self._done_check(None, str(e)))
@@ -1121,47 +1311,53 @@ class AccountDialog(ctk.CTkToplevel):
             self.v_note.set(f"Sesi gagal dicek: {error[:140]}")
             messagebox.showerror("Sesi bermasalah", f"Gagal memeriksa sesi:\n\n{error}", parent=self)
         else:
-            self.v_note.set("Sesi valid dan terhubung ke Telegram.")
+            self.v_note.set(f"Sesi '{info['session_name']}' valid dan terhubung ke Telegram.")
 
     def do_logout(self) -> None:
+        acc = self._selected_account()
+        if not acc:
+            return
+        sess = acc["session_name"]
         if self.app.is_bot_running():
             if not messagebox.askyesno(
                 "Hentikan bot?",
-                "Bot masih berjalan. Hentikan bot lalu logout dari akun Telegram ini?",
+                f"Bot masih berjalan. Hentikan bot lalu logout akun '{sess}'?",
                 parent=self,
             ):
                 return
             self.v_note.set("Menghentikan bot sebelum logout...")
             self.btn_logout.configure(state="disabled")
-            self.app.stop_bot(on_done=self._perform_logout)
+            self.app.stop_bot(on_done=lambda a=acc: self._perform_logout(a))
             return
         if not messagebox.askyesno(
-            "Logout / Ganti Akun",
-            "Hapus sesi Telegram yang tersimpan agar bisa login akun lain?",
+            "Logout / Hapus Akun",
+            f"Hapus sesi Telegram '{sess}' dari daftar akun?",
             parent=self,
         ):
             return
-        self._perform_logout()
+        self._perform_logout(acc)
 
-    def _perform_logout(self) -> None:
+    def _perform_logout(self, acc: dict) -> None:
         if not self.winfo_exists():
             return
-        st = get_account_status(self.app.cfg)
+        sess = acc["session_name"]
         env_data = read_env()
         self.btn_logout.configure(state="disabled")
-        self.v_note.set("Melakukan logout sesi Telegram...")
+        self.v_note.set(f"Melakukan logout sesi '{sess}'...")
 
         def work() -> None:
-            if st["has_creds"] and st["has_session"]:
+            has_creds = bool(env_data.get("API_ID") and env_data.get("API_HASH"))
+            sess_path = accounts.session_file(sess, BASE)
+            if has_creds and sess_path.exists():
                 import asyncio
                 from pyrogram import Client
 
                 async def revoke():
                     client = Client(
-                        st["session_name"],
+                        sess,
                         api_id=int(env_data["API_ID"]),
                         api_hash=env_data["API_HASH"],
-                        workdir=str(BASE),
+                        workdir=str(accounts.session_workdir(sess, BASE)),
                         no_updates=True,
                     )
                     await client.connect()
@@ -1181,12 +1377,7 @@ class AccountDialog(ctk.CTkToplevel):
                 finally:
                     loop.close()
 
-            for suffix in (".session", ".session-journal", ".session-wal", ".session-shm"):
-                try:
-                    (BASE / f"{st['session_name']}{suffix}").unlink(missing_ok=True)
-                except OSError:
-                    pass
-            clear_account_info()
+            accounts.delete_account(sess, delete_session_files=True, base_dir=BASE)
             self.after(0, self._done_logout)
 
         threading.Thread(target=work, daemon=True).start()
@@ -1196,13 +1387,6 @@ class AccountDialog(ctk.CTkToplevel):
             return
         self.refresh()
         self.app.refresh_account()
-        if messagebox.askyesno(
-            "Logout berhasil",
-            "Sesi akun lama sudah dihapus. Ingin login dengan akun baru sekarang?",
-            parent=self,
-        ):
-            self.destroy()
-            self.app.open_login_window()
 
 
 class SkillsPanel(ctk.CTkFrame):
@@ -1235,12 +1419,18 @@ class SkillsPanel(ctk.CTkFrame):
         tree_wrap.pack(fill="both", expand=True, padx=10)
         style_treeview(tree_wrap)
         self.tree = ttk.Treeview(
-            tree_wrap, columns=("name", "status"), show="headings", height=10, style="Modern.Treeview"
+            tree_wrap,
+            columns=("name", "accounts", "status"),
+            show="headings",
+            height=10,
+            style="Modern.Treeview",
         )
         self.tree.heading("name", text="Skill")
+        self.tree.heading("accounts", text="Akun")
         self.tree.heading("status", text="Status")
-        self.tree.column("name", width=155, anchor="w")
-        self.tree.column("status", width=90, anchor="center")
+        self.tree.column("name", width=130, anchor="w")
+        self.tree.column("accounts", width=95, anchor="w")
+        self.tree.column("status", width=80, anchor="center")
         sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -1262,7 +1452,7 @@ class SkillsPanel(ctk.CTkFrame):
 
         # Right: Skill editor
         right.grid_columnconfigure(1, weight=1)
-        right.grid_rowconfigure(3, weight=1)
+        right.grid_rowconfigure(4, weight=1)
 
         top_r = ctk.CTkFrame(right, fg_color="transparent")
         top_r.grid(row=0, column=0, columnspan=2, sticky="ew", padx=10, pady=(10, 4))
@@ -1286,14 +1476,28 @@ class SkillsPanel(ctk.CTkFrame):
         )
         self.ent_triggers.grid(row=2, column=1, sticky="ew", padx=10, pady=4)
 
+        ctk.CTkLabel(right, text="Akun (kosong = semua):").grid(row=3, column=0, sticky="w", padx=(10, 0), pady=4)
+        acc_row = ctk.CTkFrame(right, fg_color="transparent")
+        acc_row.grid(row=3, column=1, sticky="ew", padx=10, pady=4)
+        acc_row.grid_columnconfigure(0, weight=1)
+        self.v_accounts = tk.StringVar()
+        ctk.CTkEntry(
+            acc_row,
+            textvariable=self.v_accounts,
+            placeholder_text="Kosong = semua akun (atau: autoreply, akun-2)",
+        ).grid(row=0, column=0, sticky="ew")
+        ctk.CTkButton(acc_row, text="Pilih...", width=68, fg_color="gray40", command=self._pick_accounts).grid(
+            row=0, column=1, padx=(6, 0)
+        )
+
         ctk.CTkLabel(right, text="Isi Panduan\n(Markdown):", justify="left").grid(
-            row=3, column=0, sticky="nw", padx=(10, 0), pady=4
+            row=4, column=0, sticky="nw", padx=(10, 0), pady=4
         )
         self.txt_body = ctk.CTkTextbox(right, wrap="word", font=("Segoe UI", 12))
-        self.txt_body.grid(row=3, column=1, sticky="nsew", padx=10, pady=4)
+        self.txt_body.grid(row=4, column=1, sticky="nsew", padx=10, pady=4)
 
         sbar = ctk.CTkFrame(right, fg_color="transparent")
-        sbar.grid(row=4, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
+        sbar.grid(row=5, column=0, columnspan=2, sticky="ew", padx=10, pady=(4, 10))
         ctk.CTkButton(sbar, text="Simpan Skill (Ctrl+S)", width=155, command=self.save_current).pack(side="left")
         self.v_dirty = tk.StringVar(value="")
         self.lbl_dirty = ctk.CTkLabel(sbar, textvariable=self.v_dirty, text_color="#d29922")
@@ -1302,6 +1506,7 @@ class SkillsPanel(ctk.CTkFrame):
         self.txt_body.bind("<KeyRelease>", lambda _e: self._mark_dirty())
         self.v_name.trace_add("write", lambda *_: self._mark_dirty())
         self.v_triggers.trace_add("write", lambda *_: self._mark_dirty())
+        self.v_accounts.trace_add("write", lambda *_: self._mark_dirty())
 
     def _mark_dirty(self) -> None:
         if self._loading:
@@ -1313,6 +1518,52 @@ class SkillsPanel(ctk.CTkFrame):
         self.ent_triggers.configure(state="disabled" if self.v_always.get() else "normal")
         self._mark_dirty()
 
+    def _pick_accounts(self) -> None:
+        all_accs = accounts.load_accounts(base_dir=BASE)
+        if not all_accs:
+            messagebox.showinfo(
+                "Belum ada akun",
+                "Belum ada akun Telegram terdaftar. Kosongkan kolom ini agar skill berlaku untuk semua akun.",
+                parent=self.winfo_toplevel(),
+            )
+            return
+
+        dlg = ctk.CTkToplevel(self.winfo_toplevel())
+        dlg.title("Pilih Akun untuk Skill")
+        dlg.geometry("360x320")
+        dlg.transient(self.winfo_toplevel())
+        dlg.grab_set()
+
+        outer = ctk.CTkFrame(dlg, fg_color="transparent")
+        outer.pack(fill="both", expand=True, padx=14, pady=14)
+        ctk.CTkLabel(
+            outer,
+            text="Centang akun yang memakai skill ini.\n(Jika tidak ada yang dicentang = Semua Akun)",
+            text_color=("gray35", "gray70"),
+            justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+
+        current = {a.strip() for a in self.v_accounts.get().split(",") if a.strip()}
+        box = ctk.CTkScrollableFrame(outer, height=170)
+        box.pack(fill="both", expand=True, pady=(0, 10))
+        checks: list[tuple[str, tk.BooleanVar]] = []
+        for acc in all_accs:
+            sess = acc["session_name"]
+            lbl = f"@{acc['username']} ({sess})" if acc.get("username") else (f"{acc['name']} ({sess})" if acc.get("name") else sess)
+            var = tk.BooleanVar(value=sess in current)
+            ctk.CTkCheckBox(box, text=lbl, variable=var).pack(anchor="w", pady=3, padx=4)
+            checks.append((sess, var))
+
+        def apply_pick() -> None:
+            chosen = [sess for sess, var in checks if var.get()]
+            self.v_accounts.set(", ".join(chosen))
+            dlg.destroy()
+
+        btns = ctk.CTkFrame(outer, fg_color="transparent")
+        btns.pack(fill="x")
+        ctk.CTkButton(btns, text="Semua Akun", width=105, fg_color="gray40", command=lambda: (self.v_accounts.set(""), dlg.destroy())).pack(side="left")
+        ctk.CTkButton(btns, text="Terapkan", width=95, command=apply_pick).pack(side="right")
+
     def refresh_skills(self, select_slug: str | None = None) -> None:
         self.items = skills.load_skills()
         self.tree.delete(*self.tree.get_children())
@@ -1323,7 +1574,8 @@ class SkillsPanel(ctk.CTkFrame):
                 st = "Selalu Aktif"
             else:
                 st = "Aktif"
-            self.tree.insert("", "end", iid=str(i), values=(sk["name"], st))
+            acc_lbl = ", ".join(sk.get("accounts") or []) or "Semua"
+            self.tree.insert("", "end", iid=str(i), values=(sk["name"], acc_lbl, st))
 
         rows = self.tree.get_children()
         if rows:
@@ -1344,6 +1596,7 @@ class SkillsPanel(ctk.CTkFrame):
             self.index = None
             self.v_name.set("")
             self.v_triggers.set("")
+            self.v_accounts.set("")
             self.txt_body.delete("1.0", "end")
             self.v_dirty.set("")
             self._loading = False
@@ -1364,6 +1617,7 @@ class SkillsPanel(ctk.CTkFrame):
             self.v_always.set(bool(sk.get("always_on", False)))
             self.v_name.set(str(sk.get("name", "")))
             self.v_triggers.set(", ".join(sk.get("triggers") or []))
+            self.v_accounts.set(", ".join(sk.get("accounts") or []))
             self.txt_body.delete("1.0", "end")
             self.txt_body.insert("1.0", sk.get("body", ""))
             self.ent_triggers.configure(state="disabled" if self.v_always.get() else "normal")
@@ -1406,6 +1660,7 @@ class SkillsPanel(ctk.CTkFrame):
             triggers=parsed["triggers"],
             always_on=parsed["always_on"],
             body=parsed["body"] or raw,
+            accounts=parsed.get("accounts") or [],
         )
         self.refresh_skills(select_slug=saved.stem)
         self.app.flash(f"Skill '{saved.stem}.md' diimpor.")
@@ -1435,6 +1690,7 @@ class SkillsPanel(ctk.CTkFrame):
             messagebox.showerror("Isi kosong", "Isi panduan skill tidak boleh kosong.", parent=self.winfo_toplevel())
             return
         triggers = [t.strip() for t in self.v_triggers.get().split(",") if t.strip()]
+        target_accounts = [a.strip() for a in self.v_accounts.get().split(",") if a.strip()]
         old_path = None
         slug = skills.slugify_name(name)
         if self.index is not None and 0 <= self.index < len(self.items):
@@ -1447,6 +1703,7 @@ class SkillsPanel(ctk.CTkFrame):
             triggers=triggers,
             always_on=bool(self.v_always.get()),
             body=body,
+            accounts=target_accounts,
         )
         self.v_dirty.set("✓ Tersimpan")
         self.lbl_dirty.configure(text_color="#3fb950")
