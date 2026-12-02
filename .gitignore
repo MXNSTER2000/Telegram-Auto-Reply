@@ -40,3 +40,6 @@ desktop.ini
 build/
 dist/
 *.spec
+
+# Test File
+tests/
