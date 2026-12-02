@@ -1,4 +1,4 @@
-# Telegram Auto Reply (`v1.0.0`)
+# Telegram Auto Reply
 
 Aplikasi auto-reply desktop untuk **Akun Personal Telegram (userbot)** dan **Bot Telegram (`@BotFather`)** berbasis Python (`kurigram` / Pyrogram) dengan antarmuka GUI modern `CustomTkinter` (Dark/Light/System), dukungan balasan **Premade** (kata kunci/regex), **AI (LLM)** berantai (_fallback chain_), atau **keduanya**.
 
