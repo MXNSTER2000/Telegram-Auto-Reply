@@ -12,6 +12,8 @@ from pathlib import Path
 import customtkinter as ctk
 from pyrogram import Client
 from pyrogram.errors import (
+    AccessTokenExpired,
+    AccessTokenInvalid,
     ApiIdInvalid,
     FloodWait,
     PasswordHashInvalid,
@@ -22,9 +24,9 @@ from pyrogram.errors import (
 )
 
 import accounts
-from envutil import env, load_env, set_env_values
+from envutil import app_base, env, is_frozen, load_env, set_env_values
 
-BASE = Path(__file__).resolve().parent
+BASE = app_base(__file__)
 CONFIG_PATH = BASE / "config.json"
 ENV_PATH = BASE / ".env"
 ACCOUNT_PATH = BASE / "account.json"
@@ -51,6 +53,8 @@ def get_theme() -> str:
 def describe_error(exc: Exception) -> str:
     if isinstance(exc, ApiIdInvalid):
         return "API ID / API hash salah. Periksa lagi di my.telegram.org."
+    if isinstance(exc, (AccessTokenInvalid, AccessTokenExpired)):
+        return "Bot Token tidak valid atau sudah dicabut. Periksa token dari @BotFather."
     if isinstance(exc, PhoneNumberInvalid):
         return "Nomor HP ditolak Telegram. Pakai format +62812...."
     if isinstance(exc, PhoneCodeInvalid):
@@ -78,15 +82,24 @@ class LoginApp:
         ctk.set_default_color_theme("blue")
 
         root.title("Login Telegram - Auto Reply")
-        root.geometry("500x430")
+        root.geometry("500x475")
         root.resizable(False, False)
 
         outer = ctk.CTkFrame(root, fg_color="transparent")
         outer.pack(fill="both", expand=True, padx=20, pady=18)
 
         ctk.CTkLabel(
-            outer, text="Login Akun Telegram", font=("Segoe UI", 17, "bold"), anchor="w"
+            outer, text="Login Akun / Bot Telegram", font=("Segoe UI", 17, "bold"), anchor="w"
         ).pack(anchor="w")
+
+        self.mode_var = tk.StringVar(value="Akun Personal (OTP)")
+        self.mode_switch = ctk.CTkSegmentedButton(
+            outer,
+            values=["Akun Personal (OTP)", "Bot Telegram (Token)"],
+            variable=self.mode_var,
+            command=self._on_mode_change,
+        )
+        self.mode_switch.pack(fill="x", pady=(8, 6))
 
         self.status = tk.StringVar(value="Isi data dari my.telegram.org > API development tools.")
         self.status_label = ctk.CTkLabel(
@@ -97,7 +110,7 @@ class LoginApp:
             wraplength=450,
             anchor="w",
         )
-        self.status_label.pack(anchor="w", pady=(4, 12))
+        self.status_label.pack(anchor="w", pady=(2, 10))
 
         self.creds = ctk.CTkFrame(outer, corner_radius=10)
         self.creds.pack(fill="x")
@@ -111,11 +124,24 @@ class LoginApp:
         self.api_id_var = tk.StringVar(value=env("API_ID"))
         self.api_hash_var = tk.StringVar(value=env("API_HASH"))
         self.phone_var = tk.StringVar(value=default_phone)
+        self.bot_token_var = tk.StringVar()
 
-        self._field(self.creds, "Nama Sesi", self.session_var, hint="contoh: autoreply, akun-toko, akun-2", top_pad=12)
+        self._field(self.creds, "Nama Sesi", self.session_var, hint="contoh: autoreply, bot-cs, akun-2", top_pad=12)
         self._field(self.creds, "API ID", self.api_id_var)
         self._field(self.creds, "API hash", self.api_hash_var)
-        self._field(self.creds, "Nomor HP", self.phone_var, hint="contoh +6281234567890")
+
+        self.phone_box = ctk.CTkFrame(self.creds, fg_color="transparent")
+        self.phone_box.pack(fill="x")
+        self._field(self.phone_box, "Nomor HP", self.phone_var, hint="contoh +6281234567890")
+
+        self.token_box = ctk.CTkFrame(self.creds, fg_color="transparent")
+        self._field(
+            self.token_box,
+            "Bot Token",
+            self.bot_token_var,
+            show="*",
+            hint="dari @BotFather, contoh 123456789:ABCdef...",
+        )
 
         self.login_btn = ctk.CTkButton(self.creds, text="Kirim kode", command=self.start_login)
         self.login_btn.pack(anchor="w", padx=14, pady=(10, 14))
@@ -156,9 +182,29 @@ class LoginApp:
                 parent, text=hint, text_color=("gray40", "gray65"), font=("Segoe UI", 11)
             ).pack(anchor="w", padx=(119, 14))
 
+    def _is_bot_mode(self) -> bool:
+        return "bot" in self.mode_var.get().lower()
+
+    def _on_mode_change(self, _value: str = "") -> None:
+        if self.stage != "creds":
+            return
+        if self._is_bot_mode():
+            self.phone_box.pack_forget()
+            self.token_box.pack(fill="x", before=self.login_btn)
+            self.login_btn.configure(text="Verifikasi & Simpan Bot")
+            if self.session_var.get().strip() == "autoreply":
+                self.session_var.set("bot-1")
+            self.status.set("Isi API ID/Hash dari my.telegram.org dan Bot Token dari @BotFather.")
+        else:
+            self.token_box.pack_forget()
+            self.phone_box.pack(fill="x", before=self.login_btn)
+            self.login_btn.configure(text="Kirim kode")
+            self.status.set("Isi data dari my.telegram.org > API development tools.")
+
     def _busy(self, busy: bool) -> None:
         state = "disabled" if busy else "normal"
         self.login_btn.configure(state=state)
+        self.mode_switch.configure(state=state)
 
     def _on_enter(self, _event=None) -> None:
         if self.stage == "creds" and str(self.login_btn.cget("state")) != "disabled":
@@ -174,7 +220,9 @@ class LoginApp:
         session_name = accounts.slugify_session(self.session_var.get())
         api_id = self.api_id_var.get().strip()
         api_hash = self.api_hash_var.get().strip()
+        is_bot = self._is_bot_mode()
         phone = self.phone_var.get().strip().replace(" ", "")
+        bot_token = self.bot_token_var.get().strip()
 
         if not session_name:
             self.status.set("Nama sesi tidak boleh kosong.")
@@ -187,23 +235,68 @@ class LoginApp:
                 f"API hash harus 32 karakter (sekarang {len(api_hash)}). Salin ulang dari my.telegram.org."
             )
             return
-        if not re.fullmatch(r"\+?\d{8,15}", phone):
+        if is_bot:
+            if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", bot_token):
+                self.status.set("Bot Token tidak valid. Salin token lengkap dari @BotFather.")
+                return
+        elif not re.fullmatch(r"\+?\d{8,15}", phone):
             self.status.set("Nomor HP tidak valid. Contoh: +6281234567890")
             return
 
         self._busy(True)
-        self.status.set("Menghubungi Telegram...")
+        self.status.set("Memverifikasi bot ke Telegram..." if is_bot else "Menghubungi Telegram...")
         self.worker = threading.Thread(
-            target=self._run_flow, args=(session_name, int(api_id), api_hash, phone), daemon=True
+            target=self._run_flow,
+            args=(session_name, int(api_id), api_hash, phone, bot_token if is_bot else ""),
+            daemon=True,
         )
         self.worker.start()
 
-    def _run_flow(self, session_name: str, api_id: int, api_hash: str, phone: str) -> None:
+    def _run_flow(
+        self, session_name: str, api_id: int, api_hash: str, phone: str, bot_token: str = ""
+    ) -> None:
         asyncio.set_event_loop(self.loop)
         try:
-            self.loop.run_until_complete(self._flow(session_name, api_id, api_hash, phone))
+            if bot_token:
+                self.loop.run_until_complete(self._flow_bot(session_name, api_id, api_hash, bot_token))
+            else:
+                self.loop.run_until_complete(self._flow(session_name, api_id, api_hash, phone))
         except Exception as exc:
             self.events.put(("error", describe_error(exc)))
+
+    async def _flow_bot(self, session_name: str, api_id: int, api_hash: str, bot_token: str) -> None:
+        workdir = accounts.session_workdir(session_name, BASE)
+        app = Client(
+            session_name,
+            api_id=api_id,
+            api_hash=api_hash,
+            bot_token=bot_token,
+            workdir=str(workdir),
+        )
+        self.client = app
+        await app.start()
+        try:
+            me = await app.get_me()
+            set_env_values({"API_ID": str(api_id), "API_HASH": api_hash}, ENV_PATH)
+            full_name = " ".join(filter(None, [me.first_name, me.last_name])).strip()
+            entry = {
+                "id": me.id,
+                "name": full_name,
+                "username": me.username or "",
+                "phone": "",
+                "session_name": session_name,
+                "account_type": "bot",
+                "enabled": True,
+            }
+            accounts.upsert_account(entry, base_dir=BASE)
+            self.events.put(
+                ("done", f"Sesi: {session_name} (Bot)\nBot: {full_name}\n@{me.username or '-'}  (ID {me.id})")
+            )
+        finally:
+            try:
+                await app.stop()
+            except Exception:
+                pass
 
     async def _flow(self, session_name: str, api_id: int, api_hash: str, phone: str) -> None:
         self.aq = asyncio.Queue()
@@ -367,14 +460,18 @@ class LoginApp:
 
     def start_bot(self) -> None:
         if not GUI_PID_PATH.exists():
-            pythonw = Path(sys.executable).with_name("pythonw.exe")
-            exe = str(pythonw if pythonw.exists() else sys.executable)
             flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            subprocess.Popen([exe, "gui.py"], cwd=str(BASE), creationflags=flags)
+            if is_frozen():
+                cmd = [sys.executable]
+            else:
+                pythonw = Path(sys.executable).with_name("pythonw.exe")
+                exe = str(pythonw if pythonw.exists() else sys.executable)
+                cmd = [exe, "gui.py"]
+            subprocess.Popen(cmd, cwd=str(BASE), creationflags=flags)
         self.root.destroy()
 
 
-if __name__ == "__main__":
+def main() -> None:
     root = ctk.CTk()
     try:
         root.attributes("-topmost", True)
@@ -383,3 +480,7 @@ if __name__ == "__main__":
         pass
     LoginApp(root)
     root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

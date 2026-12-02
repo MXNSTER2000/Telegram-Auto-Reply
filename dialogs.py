@@ -10,9 +10,9 @@ import customtkinter as ctk
 import accounts
 import engine
 import skills
-from envutil import set_env_values
+from envutil import app_base, set_env_values
 
-BASE = Path(__file__).resolve().parent
+BASE = app_base(__file__)
 CONFIG_PATH = BASE / "config.json"
 ENV_PATH = BASE / ".env"
 ACCOUNT_PATH = BASE / "account.json"
@@ -171,6 +171,7 @@ def get_account_status(cfg: dict | None = None) -> dict:
             "has_session": has_session,
             "session_name": session_name,
             "session_path": session_path,
+            "account_type": primary.get("account_type", "user"),
             "id": primary.get("id", ""),
             "name": primary.get("name", ""),
             "username": primary.get("username", ""),
@@ -1182,6 +1183,8 @@ class AccountDialog(ctk.CTkToplevel):
             display = f"@{acc['username']}" if acc.get("username") else (acc.get("name") or sess)
             if acc.get("username") and acc.get("name"):
                 display = f"{acc['name']} (@{acc['username']})"
+            badge = "[Bot] " if acc.get("account_type") == "bot" else "[Personal] "
+            display = badge + display
             has_sess = accounts.session_file(sess, BASE).exists()
             status = "✓ Aktif" if acc.get("enabled", True) else "○ Nonaktif"
             if not has_sess:
@@ -1208,7 +1211,9 @@ class AccountDialog(ctk.CTkToplevel):
 
         active_n = sum(1 for a in all_accs if a.get("enabled", True))
         if not has_any:
-            self.v_note.set("Belum ada akun Telegram. Klik '+ Tambah Akun...' untuk login.")
+            self.v_note.set(
+                "Belum ada akun Telegram. Klik '+ Tambah Akun...' untuk login akun personal atau Bot Token (@BotFather)."
+            )
         elif bot_running:
             self.v_note.set(
                 f"{active_n} dari {len(all_accs)} akun aktif. Bot sedang berjalan — perubahan Aktif/Nonaktif "

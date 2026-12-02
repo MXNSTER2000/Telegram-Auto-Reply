@@ -7,6 +7,8 @@ from pathlib import Path
 
 from pyrogram import Client
 from pyrogram.errors import (
+    AccessTokenExpired,
+    AccessTokenInvalid,
     ApiIdInvalid,
     AuthKeyUnregistered,
     FloodWait,
@@ -17,9 +19,9 @@ from pyrogram.errors import (
 )
 
 import accounts
-from envutil import as_int, env, load_env, set_env_values, setup_console
+from envutil import app_base, as_int, env, load_env, set_env_values, setup_console
 
-BASE = Path(__file__).resolve().parent
+BASE = app_base(__file__)
 ENV_PATH = BASE / ".env"
 CONFIG_PATH = BASE / "config.json"
 setup_console()
@@ -34,18 +36,20 @@ def get_session_name() -> str:
     return accounts.next_session_name(BASE)
 
 
-def write_env(api_id: int, api_hash: str, phone: str) -> None:
-    set_env_values(
-        {"API_ID": str(api_id), "API_HASH": api_hash, "PHONE": phone},
-        ENV_PATH,
-    )
+def get_cli_bot_token() -> str | None:
+    if "--bot-token" in sys.argv:
+        idx = sys.argv.index("--bot-token")
+        if idx + 1 < len(sys.argv) and sys.argv[idx + 1].strip():
+            return sys.argv[idx + 1].strip()
+    if "--bot" in sys.argv:
+        return ""
+    return None
 
 
-def ask_credentials() -> tuple[int, str, str]:
-    print("=== Pengaturan awal ===")
+def ask_api_creds() -> tuple[int, str]:
+    print("=== Pengaturan API Telegram ===")
     print("Buka https://my.telegram.org, login, lalu buka 'API development tools'.")
-    print("Salin App api_id dan App api_hash ke sini.")
-    print()
+    print("Salin App api_id dan App api_hash ke sini.\n")
 
     while True:
         raw_id = input("API_ID   : ").strip()
@@ -60,49 +64,84 @@ def ask_credentials() -> tuple[int, str, str]:
             break
         print("API_HASH harus 32 karakter huruf/angka. Coba lagi.")
 
+    set_env_values({"API_ID": str(api_id), "API_HASH": api_hash}, ENV_PATH)
+    return api_id, api_hash
+
+
+def load_api_creds() -> tuple[int, str]:
+    api_id = as_int("API_ID")
+    api_hash = env("API_HASH")
+    if not api_id or not api_hash:
+        return ask_api_creds()
+    return api_id, api_hash
+
+
+def ask_phone() -> str:
+    phone = env("PHONE")
+    if phone and re.fullmatch(r"\+?\d{8,15}", phone):
+        use_existing = input(f"Pakai nomor {phone} dari .env? [Y/n]: ").strip().lower()
+        if use_existing in ("", "y", "ya"):
+            return phone
     while True:
         phone = input("Nomor HP (contoh +6281234567890): ").strip().replace(" ", "")
         if re.fullmatch(r"\+?\d{8,15}", phone):
             break
         print("Nomor tidak valid. Gunakan format internasional diawali +.")
-
-    write_env(api_id, api_hash, phone)
-    print("\nTersimpan ke .env\n")
-    return api_id, api_hash, phone
+    set_env_values({"PHONE": phone}, ENV_PATH)
+    return phone
 
 
-def load_credentials() -> tuple[int, str, str]:
-    api_id = as_int("API_ID")
-    api_hash = env("API_HASH")
-    phone = env("PHONE")
-    if not api_id or not api_hash:
-        api_id, api_hash, phone = ask_credentials()
-    elif not phone:
-        while True:
-            phone = input("Nomor HP (contoh +6281234567890): ").strip().replace(" ", "")
-            if re.fullmatch(r"\+?\d{8,15}", phone):
-                break
-            print("Nomor tidak valid. Gunakan format internasional diawali +.")
-        set_env_values({"PHONE": phone}, ENV_PATH)
-    return api_id, api_hash, phone
+def ask_bot_token() -> str:
+    while True:
+        token = getpass.getpass("Bot Token (dari @BotFather): ").strip()
+        if re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}", token):
+            return token
+        print("Format Bot Token tidak valid. Contoh: 123456789:ABCdef...")
 
 
 async def main() -> None:
-    api_id, api_hash, phone = load_credentials()
+    cli_token = get_cli_bot_token()
+    if cli_token is not None:
+        is_bot = True
+    else:
+        print("Pilih tipe akun yang ingin ditambahkan:")
+        print("  1. Akun Personal (Nomor HP & OTP)")
+        print("  2. Bot Telegram (Bot Token dari @BotFather)")
+        choice = input("Pilihan [1/2, default 1]: ").strip()
+        is_bot = choice == "2"
+
+    api_id, api_hash = load_api_creds()
     session_name = get_session_name()
+    if is_bot and "--session" not in sys.argv and session_name == "autoreply":
+        session_name = "bot-1"
     workdir = accounts.session_workdir(session_name, BASE)
 
-    app = Client(
-        session_name,
-        api_id=api_id,
-        api_hash=api_hash,
-        phone_number=phone,
-        workdir=str(workdir),
-    )
+    if is_bot:
+        bot_token = cli_token or ask_bot_token()
+        app = Client(
+            session_name,
+            api_id=api_id,
+            api_hash=api_hash,
+            bot_token=bot_token,
+            workdir=str(workdir),
+        )
+        phone = ""
+    else:
+        phone = ask_phone()
+        app = Client(
+            session_name,
+            api_id=api_id,
+            api_hash=api_hash,
+            phone_number=phone,
+            workdir=str(workdir),
+        )
     try:
         await app.start()
     except ApiIdInvalid:
         print("\nAPI_ID atau API_HASH salah. Hapus isi .env lalu jalankan login.bat lagi.")
+        return
+    except (AccessTokenInvalid, AccessTokenExpired):
+        print("\nBot Token tidak valid atau sudah dicabut. Periksa token dari @BotFather.")
         return
     except PhoneNumberInvalid:
         print("\nNomor telepon ditolak Telegram. Periksa format +62812... lalu coba lagi.")
@@ -129,13 +168,15 @@ async def main() -> None:
             "username": me.username or "",
             "phone": phone,
             "session_name": session_name,
+            "account_type": "bot" if is_bot else "user",
             "enabled": True,
         }
         accounts.upsert_account(entry, base_dir=BASE)
-        (BASE / "account.json").write_text(
-            json.dumps(entry, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        if not is_bot:
+            (BASE / "account.json").write_text(
+                json.dumps(entry, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
         print()
         print("Login berhasil.")
         print(f"Akun    : {full_name}")

@@ -1,7 +1,9 @@
 import re
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parent
+from envutil import app_base
+
+BASE = app_base(__file__)
 SKILLS_DIR = BASE / "skills"
 
 

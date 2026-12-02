@@ -17,9 +17,9 @@ import accounts
 import engine
 import memory
 import skills
-from envutil import as_int, env, load_env, setup_console
+from envutil import app_base, as_int, env, load_env, setup_console
 
-BASE = Path(__file__).resolve().parent
+BASE = app_base(__file__)
 CONFIG_PATH = BASE / "config.json"
 CONFIG_EXAMPLE_PATH = BASE / "config.example.json"
 ACCOUNT_PATH = BASE / "account.json"
@@ -437,19 +437,22 @@ async def run_bot() -> None:
                 await stack.enter_async_context(app)
                 me = await app.get_me()
                 full_name = " ".join(filter(None, [me.first_name, me.last_name])).strip()
+                acc_type = "bot" if getattr(me, "is_bot", False) else str(acc.get("account_type") or "user")
                 accounts.upsert_account(
                     {
                         "session_name": acc["session_name"],
+                        "account_type": acc_type,
                         "id": me.id,
                         "name": full_name,
                         "username": me.username or "",
-                        "phone": acc.get("phone") or env("PHONE"),
+                        "phone": "" if acc_type == "bot" else (acc.get("phone") or env("PHONE")),
                         "enabled": True,
                     },
                     base_dir=BASE,
                 )
-                logger.info("Masuk [%s] sebagai %s (@%s).",
-                            acc["session_name"], full_name, me.username or "-")
+                kind_lbl = "Bot" if acc_type == "bot" else "Personal"
+                logger.info("Masuk [%s] (%s) sebagai %s (@%s).",
+                            acc["session_name"], kind_lbl, full_name, me.username or "-")
             logger.info("Semua akun siap. Tekan Ctrl+C untuk berhenti.")
             while not STOP_PATH.exists():
                 await asyncio.sleep(1)

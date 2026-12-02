@@ -2,7 +2,9 @@ import json
 import re
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parent
+from envutil import app_base
+
+BASE = app_base(__file__)
 ACCOUNTS_PATH = BASE / "accounts.json"
 LEGACY_ACCOUNT_PATH = BASE / "account.json"
 CONFIG_PATH = BASE / "config.json"
@@ -31,8 +33,12 @@ def session_file(session_name: str, base_dir: Path = BASE) -> Path:
 
 
 def _normalize_account(raw: dict) -> dict:
+    acc_type = str(raw.get("account_type") or "user").strip().lower()
+    if acc_type not in ("user", "bot"):
+        acc_type = "user"
     return {
         "session_name": slugify_session(str(raw.get("session_name") or "autoreply")),
+        "account_type": acc_type,
         "id": raw.get("id") or "",
         "name": str(raw.get("name") or "").strip(),
         "username": str(raw.get("username") or "").strip(),
@@ -105,8 +111,8 @@ def upsert_account(entry: dict, accounts_path: Path | None = None, base_dir: Pat
     items = load_accounts(accounts_path, base_dir)
     for idx, existing in enumerate(items):
         if existing["session_name"] == norm["session_name"]:
-            # Preserve per-account role/prompt overrides if not explicitly provided
-            for key in ("reply_mode", "system_prompt", "knowledge"):
+            # Preserve per-account metadata/overrides if not explicitly provided
+            for key in ("account_type", "reply_mode", "system_prompt", "knowledge"):
                 if key not in entry and existing.get(key):
                     norm[key] = existing[key]
             items[idx] = norm

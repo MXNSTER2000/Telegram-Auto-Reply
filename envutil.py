@@ -3,6 +3,19 @@ import sys
 from pathlib import Path
 
 
+def is_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def app_base(source_file: str | Path | None = None) -> Path:
+    """Return the runtime data directory (exe folder when frozen, repo root otherwise)."""
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
+    if source_file is not None:
+        return Path(source_file).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 def load_env(path: str = ".env") -> None:
     p = Path(path)
     if not p.exists():

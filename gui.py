@@ -1,3 +1,4 @@
+import multiprocessing
 import os
 import re
 import subprocess
@@ -11,6 +12,7 @@ import customtkinter as ctk
 import autoreply
 import engine
 import memory
+from envutil import app_base, is_frozen
 from dialogs import (
     AIDialog,
     AIPromptPanel,
@@ -30,7 +32,7 @@ from dialogs import (
     write_env_value,
 )
 
-BASE = Path(__file__).resolve().parent
+BASE = app_base(__file__)
 CONFIG_PATH = BASE / "config.json"
 ENV_PATH = BASE / ".env"
 PID_PATH = BASE / "bot.pid"
@@ -1153,10 +1155,13 @@ class App:
         self._launch_login_proc()
 
     def _launch_login_proc(self) -> None:
-        pythonw = Path(sys.executable).with_name("pythonw.exe")
-        exe = str(pythonw if pythonw.exists() else sys.executable)
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        cmd = [exe, "login_gui.py"]
+        if is_frozen():
+            cmd = [sys.executable, "--login"]
+        else:
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            exe = str(pythonw if pythonw.exists() else sys.executable)
+            cmd = [exe, "login_gui.py"]
         sess = getattr(self, "_pending_login_session", None)
         if sess:
             cmd.extend(["--session", sess])
@@ -1465,8 +1470,9 @@ class App:
         self.btn_stop.configure(state="disabled")
         self.status.set("● Menyalakan...")
         self.status_label.configure(text_color="#d29922")
+        bot_cmd = [sys.executable, "--worker"] if is_frozen() else [sys.executable, "autoreply.py"]
         self.bot_proc = subprocess.Popen(
-            [sys.executable, "autoreply.py"],
+            bot_cmd,
             cwd=str(BASE),
             creationflags=flags,
             stdin=subprocess.DEVNULL,
@@ -1622,4 +1628,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    multiprocessing.freeze_support()
+    if "--worker" in sys.argv:
+        autoreply.main()
+    elif "--login" in sys.argv:
+        import login_gui
+
+        login_gui.main()
+    else:
+        main()

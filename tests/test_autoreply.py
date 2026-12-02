@@ -573,6 +573,132 @@ class MultiAccountTests(unittest.TestCase):
             self.assertEqual(loaded["global-skill"]["accounts"], [])
             self.assertEqual(loaded["toko-a"]["accounts"], ["akun-a", "akun-c"])
 
+    def test_bot_account_type_preserved_and_start_command_handled(self) -> None:
+        async def run_check() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                acc_path = base / "accounts.json"
+                db = base / "chats.db"
+                sdir = base / "sessions"
+                sdir.mkdir()
+                (sdir / "bot-cs.session").write_text("x", encoding="utf-8")
+
+                accounts.upsert_account(
+                    {
+                        "session_name": "bot-cs",
+                        "account_type": "bot",
+                        "id": 777001,
+                        "name": "Toko CS Bot",
+                        "username": "toko_cs_bot",
+                        "enabled": True,
+                    },
+                    accounts_path=acc_path,
+                    base_dir=base,
+                )
+                # Updating without account_type preserves "bot"
+                accounts.upsert_account(
+                    {
+                        "session_name": "bot-cs",
+                        "id": 777001,
+                        "name": "Toko CS Bot",
+                        "username": "toko_cs_bot",
+                        "reply_mode": "ai",
+                        "enabled": True,
+                    },
+                    accounts_path=acc_path,
+                    base_dir=base,
+                )
+                loaded = accounts.load_accounts(accounts_path=acc_path, base_dir=base)
+                self.assertEqual(len(loaded), 1)
+                self.assertEqual(loaded[0]["account_type"], "bot")
+                acc = loaded[0]
+
+                cfg = {
+                    "reply_mode": "both",
+                    "reply_in_groups": False,
+                    "ignore_bots": True,
+                    "ignore_service_messages": True,
+                    "cooldown_seconds": 0,
+                    "delay_seconds": [0, 0],
+                    "rules": [
+                        {"name": "ai-chat", "enabled": True, "type": "ai", "pattern": [], "prompt": "", "reply": "fallback"},
+                    ],
+                    "llm": {
+                        "enabled": True,
+                        "system_prompt": "Bot CS ramah",
+                        "knowledge": "",
+                        "temperature": 0.7,
+                        "max_tokens": 200,
+                        "history_messages": 4,
+                        "fallback": "fallback",
+                        "engines": [{"preset": "groq", "label": "Groq", "type": "api", "enabled": True}],
+                    },
+                }
+
+                class FakeClient:
+                    me = SimpleNamespace(id=777001, is_bot=True)
+
+                    def __init__(self, name, api_id=None, api_hash=None, workdir=None):
+                        self.handlers = []
+
+                    def add_handler(self, handler, group=0):
+                        self.handlers.append(handler.callback)
+
+                class FakeEngine:
+                    @staticmethod
+                    def normalize(e):
+                        return dict(e)
+
+                    @staticmethod
+                    def generate(llm_cfg, messages, temp, max_tokens, logger):
+                        return ("Halo! Ada yang bisa dibantu?", "Groq")
+
+                orig_db = memory.DB_PATH
+                orig_base = autoreply.BASE
+                orig_client = autoreply.Client
+                orig_eng = autoreply.engine
+                orig_as_int = autoreply.as_int
+                orig_env = autoreply.env
+                orig_load = autoreply.load_config
+                memory.DB_PATH = db
+                autoreply.BASE = base
+                autoreply.Client = FakeClient
+                autoreply.engine = FakeEngine
+                autoreply.as_int = lambda k: 12345 if k == "API_ID" else 0
+                autoreply.env = lambda k: "hash" if k == "API_HASH" else ""
+                autoreply.load_config = lambda: cfg
+                try:
+                    memory.init_db(db)
+                    app = autoreply.build_app(cfg, account=acc, multi=True)
+                    replies: list[str] = []
+
+                    class FakeStartMsg:
+                        id = 1
+                        text = "/start"
+                        caption = None
+                        service = None
+                        outgoing = False
+                        date = None
+                        from_user = SimpleNamespace(id=444, is_bot=False, username="user444", first_name="Budi", last_name="")
+                        chat = SimpleNamespace(id=444, type=SimpleNamespace(name="PRIVATE"), title=None, username="user444")
+
+                        async def reply_text(self, text, quote=True):
+                            replies.append(text)
+
+                    await app.handlers[0](app, FakeStartMsg())
+                    self.assertEqual(replies, ["Halo! Ada yang bisa dibantu?"])
+                    self.assertEqual(len(memory.get_chat_messages(444, db_path=db, account_session="bot-cs")), 2)
+                finally:
+                    memory.DB_PATH = orig_db
+                    autoreply.BASE = orig_base
+                    autoreply.Client = orig_client
+                    autoreply.engine = orig_eng
+                    autoreply.as_int = orig_as_int
+                    autoreply.env = orig_env
+                    autoreply.load_config = orig_load
+
+        asyncio.run(run_check())
+
 
 if __name__ == "__main__":
     unittest.main()

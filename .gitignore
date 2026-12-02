@@ -35,3 +35,8 @@ desktop.ini
 .DS_Store
 .vscode/
 .idea/
+
+# Build / Release artifacts
+build/
+dist/
+*.spec

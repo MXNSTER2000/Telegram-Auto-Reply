@@ -4,7 +4,9 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parent
+from envutil import app_base
+
+BASE = app_base(__file__)
 DB_PATH = BASE / "chats.db"
 
 _lock = threading.Lock()
