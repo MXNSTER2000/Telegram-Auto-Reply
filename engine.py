@@ -21,7 +21,7 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
 PRESETS = {
     "groq": {
-        "label": "Groq (gratis)",
+        "label": "Groq (API Gratis)",
         "type": "api",
         "base_url": "https://api.groq.com/openai/v1",
         "model": "llama-3.3-70b-versatile",
@@ -29,7 +29,7 @@ PRESETS = {
         "min_interval": 2,
     },
     "gemini": {
-        "label": "Gemini API (gratis)",
+        "label": "Google Gemini (API Gratis)",
         "type": "api",
         "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
         "model": "gemini-2.0-flash",
@@ -37,88 +37,56 @@ PRESETS = {
         "min_interval": 1,
     },
     "openrouter": {
-        "label": "OpenRouter",
+        "label": "OpenRouter (API)",
         "type": "api",
         "base_url": "https://openrouter.ai/api/v1",
-        "model": "nvidia/nemotron-3.5-super-vl:free",
+        "model": "meta-llama/llama-3.3-70b-instruct:free",
         "key_env": "OPENROUTER_API_KEY",
         "min_interval": 3,
     },
-    "openrouter-ernie": {
-        "label": "OpenRouter - Ernie Flash (gratis)",
-        "type": "api",
-        "base_url": "https://openrouter.ai/api/v1",
-        "model": "baidu/ernie-5.5-flash-preview:free",
-        "key_env": "OPENROUTER_API_KEY",
-        "min_interval": 2,
-    },
-    "openrouter-liquid": {
-        "label": "OpenRouter - LFM (gratis)",
-        "type": "api",
-        "base_url": "https://openrouter.ai/api/v1",
-        "model": "liquid/lfm-3-1.7b:free",
-        "key_env": "OPENROUTER_API_KEY",
-        "min_interval": 2,
-    },
-    "openrouter-gemma": {
-        "label": "OpenRouter - Gemma (gratis)",
-        "type": "api",
-        "base_url": "https://openrouter.ai/api/v1",
-        "model": "google/gemma-4-31b-it:free",
-        "key_env": "OPENROUTER_API_KEY",
-        "min_interval": 2,
-    },
-    "openrouter-nemotron": {
-        "label": "OpenRouter - Nemotron Super (gratis)",
-        "type": "api",
-        "base_url": "https://openrouter.ai/api/v1",
-        "model": "nvidia/nemotron-3.5-super-vl:free",
-        "key_env": "OPENROUTER_API_KEY",
-        "min_interval": 2,
-    },
     "cerebras": {
-        "label": "Cerebras (gratis)",
+        "label": "Cerebras (API Gratis)",
         "type": "api",
         "base_url": "https://api.cerebras.ai/v1",
         "model": "llama-3.3-70b",
         "key_env": "CEREBRAS_API_KEY",
         "min_interval": 1,
     },
-    "mistral": {
-        "label": "Mistral",
-        "type": "api",
-        "base_url": "https://api.mistral.ai/v1",
-        "model": "mistral-small-latest",
-        "key_env": "MISTRAL_API_KEY",
-        "min_interval": 1,
-    },
-    "deepseek": {
-        "label": "DeepSeek",
-        "type": "api",
-        "base_url": "https://api.deepseek.com/v1",
-        "model": "deepseek-chat",
-        "key_env": "LLM_API_KEY",
-        "min_interval": 0,
-    },
     "openai": {
-        "label": "OpenAI",
+        "label": "OpenAI (API)",
         "type": "api",
         "base_url": "https://api.openai.com/v1",
         "model": "gpt-4o-mini",
         "key_env": "OPENAI_API_KEY",
         "min_interval": 0,
     },
+    "deepseek": {
+        "label": "DeepSeek (API)",
+        "type": "api",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+        "key_env": "LLM_API_KEY",
+        "min_interval": 0,
+    },
+    "mistral": {
+        "label": "Mistral (API)",
+        "type": "api",
+        "base_url": "https://api.mistral.ai/v1",
+        "model": "mistral-small-latest",
+        "key_env": "MISTRAL_API_KEY",
+        "min_interval": 1,
+    },
     "ollama": {
-        "label": "Ollama lokal",
+        "label": "Ollama (Lokal)",
         "type": "local",
         "base_url": "http://127.0.0.1:11434/v1",
-        "model": "hermes3",
+        "model": "qwen2.5:3b",
         "key_env": "",
         "timeout": 60,
         "min_interval": 0,
     },
     "lmstudio": {
-        "label": "LM Studio lokal",
+        "label": "LM Studio (Lokal)",
         "type": "local",
         "base_url": "http://127.0.0.1:1234/v1",
         "model": "local-model",
@@ -127,7 +95,7 @@ PRESETS = {
         "min_interval": 0,
     },
     "claude-cli": {
-        "label": "Claude Code (langganan)",
+        "label": "Claude Code (CLI)",
         "type": "cli",
         "command": "claude",
         "args": ["-p", "{prompt}", "--output-format", "text"],
@@ -135,7 +103,7 @@ PRESETS = {
         "min_interval": 5,
     },
     "codex-cli": {
-        "label": "Codex CLI (langganan)",
+        "label": "Codex (CLI)",
         "type": "cli",
         "command": "codex",
         "args": ["exec", "{prompt}"],
@@ -143,7 +111,7 @@ PRESETS = {
         "min_interval": 5,
     },
     "gemini-cli": {
-        "label": "Gemini CLI (akun Google)",
+        "label": "Gemini (CLI)",
         "type": "cli",
         "command": "gemini",
         "args": ["-p", "{prompt}"],
@@ -151,7 +119,7 @@ PRESETS = {
         "min_interval": 3,
     },
     "copilot-cli": {
-        "label": "Copilot CLI (langganan)",
+        "label": "GitHub Copilot (CLI)",
         "type": "cli",
         "command": "copilot",
         "args": ["-p", "{prompt}"],
@@ -159,20 +127,11 @@ PRESETS = {
         "min_interval": 5,
     },
     "opencode-cli": {
-        "label": "opencode (langganan/API)",
+        "label": "OpenCode (CLI)",
         "type": "cli",
         "command": "opencode",
         "args": ["run", "{prompt}"],
         "timeout": 120,
-        "min_interval": 5,
-    },
-    "opencode-openrouter": {
-        "label": "OpenRouter via opencode (gratis)",
-        "type": "cli",
-        "command": "opencode",
-        "model": "nvidia/nemotron-3.5-lightning:free",
-        "args": ["run", "-m", "openrouter/{model}", "{prompt}"],
-        "timeout": 150,
         "min_interval": 5,
     },
     "kustom": {
@@ -183,6 +142,14 @@ PRESETS = {
         "key_env": "LLM_API_KEY",
         "min_interval": 0,
     },
+}
+
+LEGACY_PRESET_ALIASES = {
+    "openrouter-ernie": "openrouter",
+    "openrouter-liquid": "openrouter",
+    "openrouter-gemma": "openrouter",
+    "openrouter-nemotron": "openrouter",
+    "opencode-openrouter": "opencode-cli",
 }
 
 _env_cache = {"mtime": 0.0, "data": {}}
@@ -219,7 +186,8 @@ def preset_keys() -> list[str]:
 
 
 def normalize(item: dict) -> dict:
-    name = str(item.get("preset") or item.get("name") or "kustom").strip().lower()
+    raw_name = str(item.get("preset") or item.get("name") or "kustom").strip().lower()
+    name = LEGACY_PRESET_ALIASES.get(raw_name, raw_name)
     base = dict(PRESETS.get(name, {}))
     kind = str(item.get("type") or base.get("type") or "api").lower()
     if kind not in ("api", "local", "cli"):

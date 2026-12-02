@@ -78,7 +78,7 @@
     "engines": [
       {
         "preset": "groq",
-        "label": "Groq (gratis)",
+        "label": "Groq (API Gratis)",
         "type": "api",
         "base_url": "https://api.groq.com/openai/v1",
         "model": "llama-3.3-70b-versatile",
@@ -91,25 +91,25 @@
         "min_interval": 2.0
       },
       {
-        "preset": "openrouter-nemotron",
-        "label": "OpenRouter - Nemotron Super (gratis)",
+        "preset": "openrouter",
+        "label": "OpenRouter (API)",
         "type": "api",
         "base_url": "https://openrouter.ai/api/v1",
-        "model": "nvidia/nemotron-3.5-super-vl:free",
+        "model": "meta-llama/llama-3.3-70b-instruct:free",
         "key_env": "OPENROUTER_API_KEY",
         "api_key": "",
         "command": "",
         "args": [],
         "enabled": false,
         "timeout": 40,
-        "min_interval": 2.0
+        "min_interval": 3.0
       },
       {
         "preset": "ollama",
-        "label": "Ollama lokal",
+        "label": "Ollama (Lokal)",
         "type": "local",
         "base_url": "http://127.0.0.1:11434/v1",
-        "model": "hermes3",
+        "model": "qwen2.5:3b",
         "key_env": "",
         "api_key": "",
         "command": "",

@@ -66,6 +66,14 @@ class EngineTests(unittest.TestCase):
         eng = engine.normalize({"preset": "groq", "key_env": "", "api_key": ""})
         self.assertEqual(engine.status(eng), ("key kosong", "API key belum diisi"))
 
+    def test_legacy_preset_aliases_normalize_cleanly(self) -> None:
+        eng = engine.normalize({"preset": "openrouter-nemotron", "model": "nvidia/nemotron-3.5-super-vl:free"})
+        self.assertEqual(eng["preset"], "openrouter")
+        self.assertEqual(eng["base_url"], "https://openrouter.ai/api/v1")
+        self.assertEqual(eng["key_env"], "OPENROUTER_API_KEY")
+        self.assertEqual(eng["model"], "nvidia/nemotron-3.5-super-vl:free")
+        self.assertNotIn("openrouter-nemotron", engine.PRESETS)
+
 
 class AutoReplyLogicTests(unittest.TestCase):
     def test_matches_and_pick_rule_modes(self) -> None:
